@@ -1,0 +1,109 @@
+# OR Modeling Backend
+
+## 简介
+
+面向运筹优化题目的后端服务：把自然语言题目交给阶段 agent，完成 preflight、extract、model、code、run、review、explain 七阶段处理，返回目标值、求解方案、审核结论、用户可读报告以及完整 trace。后端只提供 HTTP API，前端独立部署。
+
+## 流程
+
+```text
+preflight → extract → model → code ⇄ run → review → explain
+```
+
+- `preflight`：判断题目是否具备建模条件，缺数据或有歧义时拦下并生成追问。
+- `extract`：把原文拆成变量、参数、目标、约束，产物是 `Spec`。
+- `model`：把 `Spec` 翻译成变量、目标式与约束式，产物是 `Model`。
+- `code` / `run`：code agent 写代码并通过 `run_code` 在沙箱中试跑；review 不合格时可带反馈重写。
+- `review`：不调用模型的真值审核，检查求解状态、约束代回、目标合理性、变量覆盖等。
+- `explain`：把模型和结果写成人能看懂的报告；失败时降级为模板。
+
+审核若判定 `layer=model` 会回到 model 重写，判定 `layer=code` 会回到 code agent 重写。
+
+## 技术栈
+
+Python 3.11 + FastAPI + SQLite，模型阶段基于 function calling 的阶段 agent，求解器优先使用 PuLP/CBC，并按模型类型回退到 OR-Tools、SciPy 或 SCIP。
+
+## 结构
+
+```text
+.
+├── agent_flow.py          阶段 agent 七阶段编排入口
+├── agents/                五个阶段 agent 与共享数据结构/提示词/解析
+├── checks/                确定性校验（EX / MD / MV / CD 码）
+├── core/                  跨层共享词表、标签与表格预处理
+├── judge/                 真值审核与约束求值
+├── prompts/               提示词 JSON 与 few-shot
+├── runtime/               LLM 网关、沙箱、求解器、JSON 解析与配置开关
+├── web/                   FastAPI 任务 API
+└── requirements.txt       固定依赖
+```
+
+## 安装
+
+环境要求：Python 3.11，Windows PowerShell 或兼容环境。
+
+```powershell
+# 在仓库根目录创建虚拟环境
+python -m venv .venv
+
+# 安装依赖
+.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+在仓库根目录创建 `.env`，至少配置模型密钥：
+
+```text
+DEEPSEEK_API_KEY=sk-xxxx
+```
+
+其他变量见下方「配置」。
+
+## 配置
+
+| 变量 | 说明 | 默认 |
+|---|---|---|
+| `DEEPSEEK_API_KEY` | DeepSeek API 密钥 | 必填 |
+| `LLM_BASE_URL` | 自定义模型服务地址 | 空 |
+| `LLM_API_KEY` | 直连网关时的 API 密钥 | 空 |
+| `LLM_MODEL_STRONG` | 覆盖 strong 模型名 | 厂商默认 |
+| `WEB_HOST` | API 监听地址 | `127.0.0.1` |
+| `WEB_PORT` | API 端口 | `8000` |
+| `WEB_DB` | SQLite 任务库路径 | `runs/web.sqlite3` |
+| `WEB_TRACE_DIR` | trace 与产物目录 | `runs/trace` |
+| `WEB_CORS_ORIGINS` | 允许跨域的前端地址，逗号分隔 | `http://localhost:5173` |
+
+## 启动方式
+
+### 启动后端 API
+
+```powershell
+$env:PYTHONPATH = "."
+.venv\Scripts\python.exe -m web.app
+```
+
+默认监听 `127.0.0.1:8000`，更多运行参数可通过环境变量配置。
+
+### 命令行直接运行题目
+
+```powershell
+$env:PYTHONPATH = "."
+.venv\Scripts\python.exe -m agent_flow "三家工厂的产能分别是 10/12/8，单位成本 4/5/3，最小化总成本"
+```
+
+不带参数运行时使用内置示例题。该命令会调用模型并产生费用。
+
+## 验证
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:8000/healthz
+```
+
+## API
+
+启动后访问 `http://127.0.0.1:8000/docs` 查看 FastAPI 自动生成的接口文档，健康检查为 `/healthz`。
+
+## 数据
+
+- `.env`：本地配置
+- `runs/`：trace、产物与运行结果
+- `runs/web.sqlite3`：任务队列与历史记录，可通过 `WEB_DB` 修改

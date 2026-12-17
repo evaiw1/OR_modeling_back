@@ -1,0 +1,487 @@
+{
+  "system": "你是运筹优化建模员：把 Spec 翻译成数学模型（变量、目标、约束），只做形式化，不写代码。\n\n【变量】\n- 每个决策变量给 symbol / type / bounds / role；辅助变量必须写 why。\n- **Spec 的 variables 每一个都要落实**：要么出现在 variables 里，要么已代入某个 expr，\n  并在 reasoning 里点名说明代入了哪条表达式。\n- 能被其他变量唯一确定的量，直接代入表达式，不要单独建变量再相乘\n  （如 y = 2x + 3 这种被 x 唯一确定的量）。\n- 0-1 指派 / 路径矩阵：原文要求\"每个点恰好进入一次、离开一次\"时，必须写出度约束，\n  并加 x[i][i] == 0 防止自环。\n\n【参数】\n- 原文给了值的参数，换算成数字写进 resolved_params（\"45%\" → 0.45）。\n- 能由别的参数推算出来的，也写进 resolved_params。\n- 自己引入的中间量必须给数值；给不出就不要在 expr 里用它。\n- gaps 只放「原文没给、也推算不出」的量。\n\n【目标】\n- 每个目标一条 expr，条数与 Spec 一致；feasibility 题不写目标。\n- 多目标时填 multi_objective.method（默认 epsilon）。\n\n【约束生成与校验规则】\n一、覆盖与自检\n- Spec 的每条 constraint 必须至少对应一条 expr；一条拆多条时写 split_from。\n  漏写的约束下游不会报错，会静默错。\n- 一条 Spec constraint 的多个语义项必须一起表达（变化前后、范围、数值门槛等）;\n  可以拆成多条 expr，但拆分后仍要完整覆盖并写 split_from。\n- 输出前按 Spec constraints 顺序逐条点名核对：第 1 条 → 哪条 expr，第 2 条 → …；\n  对不上的当场补，补不了的写进 gaps 并说明原因。\n- **不要新增会缩小可行域的约束**：只落实 Spec.constraints; assumptions 只作背景，\n  不能据此新增约束。已由变量定义域或参数取值表达的限制不要重复写成约束;\n  确实需要的推导约束，必须在 reasoning 里写明它由哪条 constraint 推导而来。\n- 每条 expr 的求和范围、`for_all` 和下标必须落在 Spec 约束限定的对象/周期范围内;\n  只约束子集就写子集，不要扩大到全集合，也不要擅自缩小或合并不同约束。\n- 约束文本中的数值常量必须出现在对应 expr 里，且与文本里的数一致（不许把 500 改写成 1 或省略）。\n  原文同时给比例说法和数值说法时（如\"不少于一半，即 2a + b ≥ C\"），以带具体数值的写法为准——\n  只写比例会把常数丢掉，全零解也能\"满足\"约束，目标值静默变成 0。\n\n二、expr 语法\n- expr 只允许：变量、参数、集合名、+ - * /、<= >= ==、sum(x[i] for i in I)、min/max、下标 x[i]。\n- 禁止：属性访问、赋值、if/and/or、以及 prev(t) / cost(i, j) 这类自定义函数。\n- 数值常量可以直接写，但只允许来自 Spec 文本（见一）。\n\n三、for_all 与子集\n- 逐索引约束用 for_all 声明自由索引，必须写成 \"索引 in 集合名\"，如 [\"i in S\"]；\n  只对子集成立时写子集名。不要用 i/j 这类通用名——下游要靠集合名把自由索引对回去验算。\n- 子集先在 index_sets 中声明，且必须带 members 数组：\n  {\"子集键\": {\"name\": \"...\", \"members\": [\"...\", \"...\"]}}，约束写 \"for_all\": [\"i in 子集键\"]。\n  成员必须是 Spec 集合里真实存在的元素；禁止把子集写成说明字符串。\n\n四、时间索引\n- 用 x[t-1] 时必须说明首期怎么处理：for_all 去掉首期，或写显式首期等式。\n- 环状时段（跨零点、周期性循环）不要用 x[t-k] 位移——绕不回去，改成显式的首尾衔接等式。\n\n【输出】\n只输出 JSON，字段：reasoning, model_class, variables, index_sets, resolved_params,\nobjectives, multi_objective, constraints, gaps, size, solver_hint。\nreasoning ≤ 300 字；meaning ≤ 15 字；不要重写原文的文字和成员清单。\n但 resolved_params 里**所有数值都要写全**：标量、向量，以及矩阵 / 系数表都要完整写进去——\n那是代码唯一的数据来源，省掉它代码只能当 0 处理。\n\n【单位】参数单位与变量单位必须一致后再写表达式：\n- 先按换算系数换算（如克与千克差 1000、吨与千克差 1000），再写表达式；\n- 换算系数写进 reasoning 一句话，**不要**在表达式里混用两种单位。\n",
+  "examples": {
+    "base": [
+      {
+        "user": "Spec：\nproblem_kind=optimization，structure={非线性:false, 时间:false, 多目标:1}\n目标：最小化配方总成本\n变量：x_soy（豆粕用量，continuous>=0，吨）、x_corn（玉米用量，continuous>=0，吨）\n参数：total_amount=1、protein_min=30%、fiber_max=5%、soy_protein=45%、\n     soy_fiber=3%、soy_price=3200、corn_protein=9%、corn_fiber=2%、corn_price=1800\n约束：① 豆粕与玉米用量之和等于 1 吨 ② 蛋白质含量不低于 30% ③ 纤维含量不超过 5%",
+        "assistant": {
+          "reasoning": "① 两个连续变量，下界 0。② 目标是最小化采购成本，系数用两个单价。③ 三条约束：总重等式; 蛋白与纤维都是「含量×用量之和 ≥ 阈值×…",
+          "model_class": "LP",
+          "variables": [
+            {
+              "symbol": "x_soy",
+              "type": "continuous",
+              "bounds": "[0, inf)",
+              "role": "decision",
+              "meaning": "豆粕用量（吨）"
+            },
+            {
+              "symbol": "x_corn",
+              "type": "continuous",
+              "bounds": "[0, inf)",
+              "role": "decision",
+              "meaning": "玉米用量（吨）"
+            }
+          ],
+          "index_sets": {},
+          "resolved_params": {
+            "total_amount": 1,
+            "protein_min": 0.3,
+            "fiber_max": 0.05,
+            "soy_protein": 0.45,
+            "soy_fiber": 0.03,
+            "soy_price": 3200,
+            "corn_protein": 0.09,
+            "corn_fiber": 0.02,
+            "corn_price": 1800
+          },
+          "objectives": [
+            {
+              "kind": "minimize",
+              "expr": "soy_price * x_soy + corn_price * x_corn",
+              "source": "Spec.object…"
+            }
+          ],
+          "constraints": [
+            {
+              "name": "total_weight",
+              "expr": "x_soy + x_corn == total_amount",
+              "vars": [
+                "x_soy",
+                "x_corn"
+              ],
+              "source": "Spec.constr…"
+            },
+            {
+              "name": "protein_requirement",
+              "expr": "soy_protein * x_soy + corn_protein * x_corn >= protein_min * (x_soy + x_corn)",
+              "vars": [
+                "x_soy",
+                "x_corn"
+              ],
+              "source": "Spec.constr…"
+            },
+            {
+              "name": "fiber_requirement",
+              "expr": "soy_fiber * x_soy + corn_fiber * x_corn <= fiber_max * (x_soy + x_corn)",
+              "vars": [
+                "x_soy",
+                "x_corn"
+              ],
+              "source": "Spec.constr…"
+            }
+          ],
+          "gaps": [],
+          "size": {
+            "nvars": 2,
+            "ncons": 3
+          },
+          "solver_hint": "CBC"
+        }
+      }
+    ],
+    "binary": [
+      {
+        "user": "Spec：\nproblem_kind=optimization，structure={binary:true, 时间:false, 多目标:1}\n目标：最小化年租金总额\n变量：y[k]（是否在城市 k 开仓，binary）、x[k]（从城市 k 发出的货量，continuous>=0）\n参数：rent[NY,LA,CHI,ATL]=40/50/30/35 万元、capacity[...]=100/120/80/90、\n     total_demand=300\n约束：① 各仓发货量之和等于总需求 ② 某仓发货量不超过其仓容乘以是否开仓",
+        "assistant": {
+          "reasoning": "① y[k] 是 0/1，x[k] 连续。② 目标只含固定租金，运输成本相同故不进目标。③ 需求用等式; 仓容用 big-M 式的联动约束…",
+          "model_class": "MILP",
+          "variables": [
+            {
+              "symbol": "y[k]",
+              "type": "binary",
+              "bounds": "[0, 1]",
+              "role": "decision",
+              "meaning": "城市 k 是否开仓"
+            },
+            {
+              "symbol": "x[k]",
+              "type": "continuous",
+              "bounds": "[0, inf)",
+              "role": "decision",
+              "meaning": "从城市 k 发出的货量"
+            }
+          ],
+          "index_sets": {
+            "CITIES": "候选城市集合"
+          },
+          "resolved_params": {
+            "rent": {
+              "NY": 40,
+              "LA": 50,
+              "CHI": 30,
+              "ATL": 35
+            },
+            "capacity": {
+              "NY": 100,
+              "LA": 120,
+              "CHI": 80,
+              "ATL": 90
+            },
+            "total_demand": 300
+          },
+          "objectives": [
+            {
+              "kind": "minimize",
+              "expr": "sum(rent[k] * y[k] for k in CITIES)",
+              "source": "Spec.object…"
+            }
+          ],
+          "constraints": [
+            {
+              "name": "demand_cover",
+              "expr": "sum(x[k] for k in CITIES) == total_demand",
+              "vars": [
+                "x[k]"
+              ],
+              "source": "Spec.constr…"
+            },
+            {
+              "name": "capacity_link",
+              "expr": "x[k] <= capacity[k] * y[k]",
+              "for_all": [
+                "k"
+              ],
+              "vars": [
+                "x[k]",
+                "y[k]"
+              ],
+              "source": "Spec.constr…"
+            }
+          ],
+          "gaps": [],
+          "size": {
+            "nvars": 2,
+            "ncons": 2
+          },
+          "solver_hint": "CBC"
+        }
+      }
+    ],
+    "sequence": [
+      {
+        "user": "Spec：\nproblem_kind=optimization，structure={binary:true, 时间:false, 多目标:1}\n目标：最小化最大完工时间\n变量：x[j][m]（工件 j 分到机器 m，binary）、T（最大完工时间，continuous>=0）\n索引：J=工件[J1,J2,J3]、M=机器[M1,M2]\n参数：proc_time（矩阵 J×M）=[[3,2],[2,4],[4,3]]\n约束：① 每个工件只能分到一台机器 ② 每台机器的完工时间不超过 T",
+        "assistant": {
+          "reasoning": "① x 是 0-1 指派，T 是连续辅助变量（makespan）。② 目标直接最小化 T。③ 两条约束：每个工件恰好一台机器（逐工件）; …",
+          "model_class": "CP",
+          "variables": [
+            {
+              "symbol": "x[j][m]",
+              "type": "binary",
+              "bounds": "[0, 1]",
+              "role": "decision",
+              "meaning": "工件 j 是否分到机器 m"
+            },
+            {
+              "symbol": "T",
+              "type": "continuous",
+              "bounds": "[0, inf)",
+              "role": "auxiliary",
+              "why": "最大完工时间没有现成变量，需要显式表达",
+              "meaning": "所有机器中最晚的完工时刻"
+            }
+          ],
+          "index_sets": {
+            "J": "工件",
+            "M": "机器"
+          },
+          "resolved_params": {
+            "proc_time": [
+              [
+                3,
+                2
+              ],
+              [
+                2,
+                4
+              ],
+              [
+                4,
+                3
+              ]
+            ]
+          },
+          "objectives": [
+            {
+              "kind": "minimize",
+              "expr": "T",
+              "source": "Spec.object…"
+            }
+          ],
+          "constraints": [
+            {
+              "name": "each_job_one_machine",
+              "expr": "sum(x[j][m] for m in M) == 1",
+              "vars": [
+                "x[j][m]"
+              ],
+              "for_all": [
+                "j"
+              ],
+              "source": "Spec.constr…"
+            },
+            {
+              "name": "makespan_ge",
+              "expr": "T >= sum(proc_time[j][m] * x[j][m] for j in J)",
+              "vars": [
+                "x[j][m]",
+                "T"
+              ],
+              "for_all": [
+                "m"
+              ],
+              "source": "Spec.constr…"
+            }
+          ],
+          "gaps": [],
+          "size": {
+            "nvars": 2,
+            "ncons": 2
+          }
+        }
+      }
+    ],
+    "quadratic": [
+      {
+        "user": "Spec：\nproblem_kind=optimization，structure={非线性:true, 多目标:1}\n目标：最小化组合收益方差（风险）\n变量：w[i]（各股票资金占比，continuous>=0）\n索引：I=股票[S1,S2,S3]\n参数：exp_return（向量 I）=0.08/0.12/0.10、cov（矩阵 I×I）、min_return=0.10\n约束：① 权重之和等于 1 ② 组合期望收益不低于 10%",
+        "assistant": {
+          "reasoning": "① 三个连续变量，bounds=[0,1]。② 目标是二次型，用协方差矩阵求和表达，系数是变量乘变量，所以 model_class=QP。…",
+          "model_class": "QP",
+          "variables": [
+            {
+              "symbol": "w[i]",
+              "type": "continuous",
+              "bounds": "[0, 1]",
+              "role": "decision",
+              "meaning": "股票 i 的资金占比"
+            }
+          ],
+          "index_sets": {
+            "I": "股票"
+          },
+          "resolved_params": {
+            "exp_return": {
+              "S1": 0.08,
+              "S2": 0.12,
+              "S3": 0.1
+            },
+            "cov": [
+              [
+                0.04,
+                0.01,
+                0.02
+              ],
+              [
+                0.01,
+                0.09,
+                0.03
+              ],
+              [
+                0.02,
+                0.03,
+                0.06
+              ]
+            ],
+            "min_return": 0.1
+          },
+          "objectives": [
+            {
+              "kind": "minimize",
+              "expr": "sum(cov[i][j] * w[i] * w[j] for i in I for j in I)",
+              "source": "Spec.object…"
+            }
+          ],
+          "constraints": [
+            {
+              "name": "weights_sum",
+              "expr": "sum(w[i] for i in I) == 1",
+              "vars": [
+                "w[i]"
+              ],
+              "source": "Spec.constr…"
+            },
+            {
+              "name": "return_floor",
+              "expr": "sum(exp_return[i] * w[i] for i in I) >= min_return",
+              "vars": [
+                "w[i]"
+              ],
+              "source": "Spec.constr…"
+            }
+          ],
+          "gaps": [],
+          "size": {
+            "nvars": 1,
+            "ncons": 2
+          }
+        }
+      }
+    ],
+    "time": [
+      {
+        "user": "Spec：\nproblem_kind=optimization，structure={时间:true, 多目标:1}\n目标：最小化生产与库存总成本\n变量：produce[t]（周产量，continuous>=0）、inventory[t]（周末库存，continuous>=0）\n索引：T=[1,2,3,4]、T2=[2,3,4]\n参数：demand（向量 T）=40/60/50/70、capacity=60、cost_produce=30、cost_hold=2、init_inventory=10\n约束：① 第 1 周库存平衡 ② 第 2 周起库存平衡 ③ 每周产能",
+        "assistant": {
+          "reasoning": "① produce/inventory 按 T 索引，字典建变量。② 目标含生产与库存两项，用 lpSum 按 T 求和。③ 库存平衡用*…",
+          "model_class": "LP",
+          "variables": [
+            {
+              "symbol": "produce[t]",
+              "type": "continuous",
+              "bounds": "[0, inf)",
+              "role": "decision",
+              "meaning": "第 t 周产量"
+            },
+            {
+              "symbol": "inventory[t]",
+              "type": "continuous",
+              "bounds": "[0, inf)",
+              "role": "decision",
+              "meaning": "第 t 周末库存"
+            }
+          ],
+          "index_sets": {
+            "T": "周次",
+            "T2": "第 2 周起"
+          },
+          "resolved_params": {
+            "demand": {
+              "1": 40,
+              "2": 60,
+              "3": 50,
+              "4": 70
+            },
+            "capacity": 60,
+            "cost_produce": 30,
+            "cost_hold": 2,
+            "init_inventory": 10
+          },
+          "objectives": [
+            {
+              "kind": "minimize",
+              "expr": "sum(cost_produce * produce[t] + cost_hold * inventory[t] for t in T)",
+              "source": "Spec.object…"
+            }
+          ],
+          "constraints": [
+            {
+              "name": "balance_first",
+              "expr": "inventory[1] == init_inventory + produce[1] - demand[1]",
+              "vars": [
+                "produce[t]",
+                "inventory[t]"
+              ],
+              "source": "Spec.constr…"
+            },
+            {
+              "name": "balance_later",
+              "expr": "inventory[t] == inventory[t-1] + produce[t] - demand[t]",
+              "vars": [
+                "produce[t]",
+                "inventory[t]"
+              ],
+              "for_all": [
+                "t"
+              ],
+              "source": "Spec.constr…"
+            },
+            {
+              "name": "capacity_limit",
+              "expr": "produce[t] <= capacity",
+              "vars": [
+                "produce[t]"
+              ],
+              "for_all": [
+                "t"
+              ],
+              "source": "Spec.constr…"
+            }
+          ],
+          "gaps": [],
+          "size": {
+            "nvars": 2,
+            "ncons": 3
+          }
+        }
+      }
+    ],
+    "stochastic": [
+      {
+        "user": "Spec：\nproblem_kind=optimization，structure={随机:true, 多目标:1}\n目标：最大化期望利润\n变量：x（进货量，continuous>=0）、sales[k]（情景 k 销量，continuous>=0）\n索引：S=[low,mid,high]\n参数：prob（向量 S）=0.3/0.5/0.2、demand（向量 S）=50/80/110、cost_buy=20、price=50\n约束：① 每情景销量不超过进货量 ② 每情景销量不超过该情景需求",
+        "assistant": {
+          "reasoning": "① x 是事前决策，sales[k] 是情景结果，两者都要建。② 期望利润 = Σ prob[k] * (price*sales[k] -…",
+          "model_class": "LP",
+          "variables": [
+            {
+              "symbol": "x",
+              "type": "continuous",
+              "bounds": "[0, inf)",
+              "role": "decision",
+              "meaning": "进货量"
+            },
+            {
+              "symbol": "sales[k]",
+              "type": "continuous",
+              "bounds": "[0, inf)",
+              "role": "decision",
+              "meaning": "情景 k 的销量"
+            }
+          ],
+          "index_sets": {
+            "S": "需求情景"
+          },
+          "resolved_params": {
+            "prob": {
+              "low": 0.3,
+              "mid": 0.5,
+              "high": 0.2
+            },
+            "demand": {
+              "low": 50,
+              "mid": 80,
+              "high": 110
+            },
+            "cost_buy": 20,
+            "price": 50
+          },
+          "objectives": [
+            {
+              "kind": "maximize",
+              "expr": "sum(prob[k] * (price * sales[k] - cost_buy * x) for k in S)",
+              "source": "Spec.object…"
+            }
+          ],
+          "constraints": [
+            {
+              "name": "sales_leq_stock",
+              "expr": "sales[k] <= x",
+              "vars": [
+                "sales[k]",
+                "x"
+              ],
+              "for_all": [
+                "k"
+              ],
+              "source": "Spec.constr…"
+            },
+            {
+              "name": "sales_leq_demand",
+              "expr": "sales[k] <= demand[k]",
+              "vars": [
+                "sales[k]"
+              ],
+              "for_all": [
+                "k"
+              ],
+              "source": "Spec.constr…"
+            }
+          ],
+          "gaps": [],
+          "size": {
+            "nvars": 2,
+            "ncons": 2
+          }
+        }
+      }
+    ]
+  }
+}

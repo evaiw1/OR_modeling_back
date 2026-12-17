@@ -1,0 +1,223 @@
+"""任务与计数表的读写。SQLite 单文件，表即队列。
+
+状态迁移都收在这里，`app` 与 `runner` 只调用本模块，不直接写 SQL。
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import uuid
+from contextlib import closing
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS tasks (
+  id          TEXT PRIMARY KEY,
+  owner       TEXT NOT NULL DEFAULT 'local',
+  status      TEXT NOT NULL,
+  stage       TEXT,
+  question    TEXT NOT NULL,
+  answers     TEXT,
+  result      TEXT,
+  solution    TEXT,
+  error       TEXT,
+  cost_usd    REAL NOT NULL DEFAULT 0,
+  created_at  TEXT NOT NULL,
+  claimed_at  TEXT,
+  finished_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, created_at);
+CREATE INDEX IF NOT EXISTS idx_tasks_created ON tasks(created_at);
+
+CREATE TABLE IF NOT EXISTS counters (
+  scope   TEXT NOT NULL,
+  subject TEXT NOT NULL,
+  window  TEXT NOT NULL,
+  count   INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (scope, subject, window)
+);
+"""
+
+QUEUED, RUNNING, BLOCKED, DONE, FAILED = "queued", "running", "blocked", "done", "failed"
+
+
+def now() -> str:
+    """UTC ISO8601，秒级。"""
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class Store:
+    """任务表 + 计数表。每个方法自己开连接，避免线程间共享。"""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    # ---------------------------------------------------------------- 基建
+    def _connect(self) -> sqlite3.Connection:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(self.path, timeout=10)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA busy_timeout=5000")
+        return conn
+
+    def init(self) -> None:
+        with closing(self._connect()) as conn, conn:
+            conn.executescript(SCHEMA)
+
+    # ---------------------------------------------------------------- 任务
+    def create(self, question: str, answers: dict | None = None) -> str:
+        task_id = uuid.uuid4().hex
+        with closing(self._connect()) as conn, conn:
+            conn.execute(
+                "INSERT INTO tasks (id, status, question, answers, created_at)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (task_id, QUEUED, question, json.dumps(answers, ensure_ascii=False) if answers else None, now()),
+            )
+        return task_id
+
+    def get(self, task_id: str) -> dict[str, Any] | None:
+        with closing(self._connect()) as conn:
+            row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        return dict(row) if row else None
+
+    def claim(self, task_id: str) -> dict[str, Any] | None:
+        """把 queued 改成 running；已被别人抢走则返回 None。"""
+        with closing(self._connect()) as conn, conn:
+            cur = conn.execute(
+                "UPDATE tasks SET status = ?, claimed_at = ? WHERE id = ? AND status = ?",
+                (RUNNING, now(), task_id, QUEUED),
+            )
+            if cur.rowcount == 0:
+                return None
+        return self.get(task_id)
+
+    def next_queued(self) -> str | None:
+        """取一条排队最久的任务 id。"""
+        with closing(self._connect()) as conn:
+            row = conn.execute(
+                "SELECT id FROM tasks WHERE status = ? ORDER BY created_at LIMIT 1", (QUEUED,)
+            ).fetchone()
+        return str(row["id"]) if row else None
+
+    def claim_next(self) -> str | None:
+        """原子认领排队最久的一条，返回 id；没有可认领的返回 None。"""
+        with closing(self._connect()) as conn, conn:
+            row = conn.execute(
+                "SELECT id FROM tasks WHERE status = ? ORDER BY created_at LIMIT 1", (QUEUED,)
+            ).fetchone()
+            if row is None:
+                return None
+            task_id = str(row["id"])
+            cur = conn.execute(
+                "UPDATE tasks SET status = ?, claimed_at = ? WHERE id = ? AND status = ?",
+                (RUNNING, now(), task_id, QUEUED),
+            )
+            return task_id if cur.rowcount else None
+
+    def finish(
+        self,
+        task_id: str,
+        status: str,
+        *,
+        result: dict | None = None,
+        solution: dict | None = None,
+        error: str | None = None,
+        cost_usd: float = 0.0,
+    ) -> None:
+        with closing(self._connect()) as conn, conn:
+            conn.execute(
+                "UPDATE tasks SET status = ?, stage = NULL, result = ?, solution = ?,"
+                " error = ?, cost_usd = ?, finished_at = ? WHERE id = ?",
+                (
+                    status,
+                    json.dumps(result, ensure_ascii=False) if result else None,
+                    json.dumps(solution, ensure_ascii=False) if solution else None,
+                    error,
+                    cost_usd,
+                    now(),
+                    task_id,
+                ),
+            )
+
+    def requeue(self, task_id: str, answers: dict | None = None) -> bool:
+        """blocked/超时 的任务重新排队；只有当前状态允许时才成功。"""
+        with closing(self._connect()) as conn, conn:
+            row = conn.execute("SELECT status, answers FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            if row is None or row["status"] not in (BLOCKED, RUNNING):
+                return False
+            merged = json.loads(row["answers"]) if row["answers"] else {}
+            merged.update(answers or {})
+            conn.execute(
+                "UPDATE tasks SET status = ?, answers = ?, error = NULL, claimed_at = NULL"
+                " WHERE id = ?",
+                (QUEUED, json.dumps(merged, ensure_ascii=False) if merged else None, task_id),
+            )
+        return True
+
+    def recover(self, stale_after_s: int = 180) -> int:
+        """进程重启或任务卡死：running 超时的改回 queued，返回条数。"""
+        deadline = (datetime.now(UTC) - timedelta(seconds=stale_after_s)).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+        with closing(self._connect()) as conn, conn:
+            cur = conn.execute(
+                "UPDATE tasks SET status = ?, claimed_at = NULL"
+                " WHERE status = ? AND (claimed_at IS NULL OR claimed_at <= ?)",
+                (QUEUED, RUNNING, deadline),
+            )
+            return cur.rowcount
+
+    def history(self, limit: int = 20, offset: int = 0) -> tuple[list[dict], int]:
+        with closing(self._connect()) as conn:
+            total = conn.execute("SELECT COUNT(*) AS n FROM tasks").fetchone()["n"]
+            rows = conn.execute(
+                "SELECT id, status, question, result, error, cost_usd, created_at, finished_at"
+                " FROM tasks ORDER BY created_at DESC LIMIT ? OFFSET ?",
+                (limit, offset),
+            ).fetchall()
+        return [dict(row) for row in rows], int(total)
+
+    def stats(self) -> dict[str, Any]:
+        day = now()[:10]
+        with closing(self._connect()) as conn:
+            counts = {
+                row["status"]: row["n"]
+                for row in conn.execute("SELECT status, COUNT(*) AS n FROM tasks GROUP BY status")
+            }
+            cost = conn.execute(
+                "SELECT COALESCE(SUM(cost_usd), 0) AS c FROM tasks WHERE created_at LIKE ?",
+                (f"{day}%",),
+            ).fetchone()["c"]
+        return {
+            "queued": counts.get(QUEUED, 0),
+            "running": counts.get(RUNNING, 0),
+            "cost_today_usd": round(float(cost), 5),
+        }
+
+    def prune(self, days: int) -> int:
+        """删掉超过保留期的任务（连带计数表里的旧窗口）。"""
+        deadline = (datetime.now(UTC) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with closing(self._connect()) as conn, conn:
+            removed = conn.execute("DELETE FROM tasks WHERE created_at < ?", (deadline,)).rowcount
+            conn.execute("DELETE FROM counters WHERE window < ?", (deadline[:16],))
+        return removed
+
+    # ---------------------------------------------------------------- 限流
+    def take_token(self, subject: str, limit: int) -> bool:
+        """给 `subject` 在本分钟计一次；超过 `limit` 返回 False。"""
+        window = now()[:16]
+        with closing(self._connect()) as conn, conn:
+            conn.execute(
+                "INSERT INTO counters (scope, subject, window, count) VALUES ('ip', ?, ?, 1)"
+                " ON CONFLICT(scope, subject, window) DO UPDATE SET count = count + 1",
+                (subject, window),
+            )
+            count = conn.execute(
+                "SELECT count FROM counters WHERE scope = 'ip' AND subject = ? AND window = ?",
+                (subject, window),
+            ).fetchone()["count"]
+        return int(count) <= limit
