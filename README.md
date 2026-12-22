@@ -50,19 +50,26 @@ python -m venv .venv
 .venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-在仓库根目录创建 `.env`，至少配置模型密钥：
+在仓库根目录创建 `.env`，至少配置模型密钥和初始管理员：
 
 ```text
 DEEPSEEK_API_KEY=sk-xxxx
+WEB_ADMIN_USERNAME=admin
+WEB_ADMIN_PASSWORD=请换成至少8位的密码
 ```
 
-其他变量见下方「配置」。
+其他变量见下方「配置」。首次启动时按 `WEB_ADMIN_USERNAME` / `WEB_ADMIN_PASSWORD` 创建管理员，已有管理员不会被覆盖。
 
 ## 配置
 
 | 变量 | 说明 | 默认 |
 |---|---|---|
 | `DEEPSEEK_API_KEY` | DeepSeek API 密钥 | 必填 |
+| `WEB_ADMIN_USERNAME` | 初始管理员用户名 | 空 |
+| `WEB_ADMIN_PASSWORD` | 初始管理员密码，至少 8 位 | 空 |
+| `WEB_SESSION_TTL_HOURS` | 登录会话有效小时数 | `168` |
+| `WEB_COOKIE_SECURE` | HTTPS 生产环境设为 `1` | `0` |
+| `WEB_LOGIN_RATE_PER_MIN` | 每 IP 每分钟登录尝试上限 | `10` |
 | `LLM_BASE_URL` | 自定义模型服务地址 | 空 |
 | `LLM_API_KEY` | 直连网关时的 API 密钥 | 空 |
 | `LLM_MODEL_STRONG` | 覆盖 strong 模型名 | 厂商默认 |
@@ -91,6 +98,14 @@ $env:PYTHONPATH = "."
 ```
 
 不带参数运行时使用内置示例题。该命令会调用模型并产生费用。
+
+## 用户与登录
+
+- 首次启动按 `.env` 中的 `WEB_ADMIN_USERNAME` / `WEB_ADMIN_PASSWORD` 创建管理员，已有管理员不会被覆盖
+- 前端登录页为 `/login`，会话使用 HttpOnly Cookie，状态修改请求需要携带 `X-CSRF-Token`
+- 普通用户只能查看和操作自己的任务，管理员可以查看全部任务
+- 管理员可通过 `POST /api/admin/users` 创建用户，通过 `GET /api/admin/users` 查看用户列表
+- 生产环境使用 HTTPS 时设置 `WEB_COOKIE_SECURE=1`
 
 ## 验证
 

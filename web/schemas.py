@@ -2,11 +2,59 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
 MAX_QUESTION = 64_000
+
+
+class LoginIn(BaseModel):
+    """用户名密码登录。"""
+
+    username: str = Field(..., min_length=1, max_length=64)
+    password: str = Field(..., min_length=1, max_length=256)
+
+    @field_validator("username")
+    @classmethod
+    def _username(cls, value: str) -> str:
+        text = value.strip()
+        if not text:
+            raise ValueError("username 不能为空")
+        return text
+
+
+class UserCreateIn(BaseModel):
+    """管理员创建用户。"""
+
+    username: str = Field(..., min_length=1, max_length=64)
+    password: str = Field(..., min_length=8, max_length=256)
+    role: Literal["user", "admin"] = "user"
+
+    @field_validator("username")
+    @classmethod
+    def _username(cls, value: str) -> str:
+        text = value.strip()
+        if not text:
+            raise ValueError("username 不能为空")
+        return text
+
+
+class UserOut(BaseModel):
+    id: str
+    username: str
+    role: str
+
+
+class AuthOut(BaseModel):
+    """登录/当前用户响应：csrf_token 用于后续状态修改请求。"""
+
+    user: UserOut
+    csrf_token: str
+
+
+class LogoutOut(BaseModel):
+    ok: bool = True
 
 
 class TaskCreate(BaseModel):

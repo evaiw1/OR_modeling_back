@@ -17,6 +17,13 @@ def _int(name: str, default: int) -> int:
         return default
 
 
+def _bool(name: str, default: bool = False) -> bool:
+    value = os.getenv(name, "").strip().lower()
+    if not value:
+        return default
+    return value in {"1", "true", "yes", "on"}
+
+
 @dataclass(frozen=True)
 class Config:
     """一次启动内的全部可调项。"""
@@ -25,11 +32,17 @@ class Config:
     port: int = 8000
     concurrency: int = 4
     rate_per_min: int = 6
+    login_rate_per_min: int = 10
     cors_origins: list[str] = field(default_factory=lambda: ["http://localhost:5173"])
     db_path: Path = DEFAULT_DB
     trace_dir: Path = Path("runs/trace")
     retention_days: int = 30
     max_question_chars: int = 64_000
+    session_cookie_name: str = "or_session"
+    session_ttl_hours: int = 168
+    cookie_secure: bool = False
+    admin_username: str = ""
+    admin_password: str = ""
 
 
 def load() -> Config:
@@ -44,8 +57,13 @@ def load() -> Config:
         port=_int("WEB_PORT", 8000),
         concurrency=max(1, _int("WEB_CONCURRENCY", 4)),
         rate_per_min=max(1, _int("WEB_RATE_PER_MIN", 6)),
+        login_rate_per_min=max(1, _int("WEB_LOGIN_RATE_PER_MIN", 10)),
         cors_origins=origins,
         db_path=Path(os.getenv("WEB_DB", str(DEFAULT_DB))),
         trace_dir=Path(os.getenv("WEB_TRACE_DIR", "runs/trace")),
         retention_days=max(1, _int("WEB_RETENTION_DAYS", 30)),
+        session_ttl_hours=max(1, _int("WEB_SESSION_TTL_HOURS", 168)),
+        cookie_secure=_bool("WEB_COOKIE_SECURE", False),
+        admin_username=os.getenv("WEB_ADMIN_USERNAME", "").strip(),
+        admin_password=os.getenv("WEB_ADMIN_PASSWORD", ""),
     )
