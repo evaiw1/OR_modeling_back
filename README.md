@@ -58,21 +58,75 @@ WEB_ADMIN_USERNAME=admin
 WEB_ADMIN_PASSWORD=请换成至少8位的密码
 ```
 
+默认使用 DeepSeek。如果使用 RAG，还需要配置阿里云 embedding 密钥；如果切换 provider，按下面的表填写对应密钥：
+
+```text
+# RAG embedding（默认 text-embedding-v4）
+# DASHSCOPE_API_KEY=sk-xxxx
+
+# 切换模型厂商示例
+# LLM_PROVIDER=openai
+# OPENAI_API_KEY=sk-xxxx
+
+# 或切换 Qwen；它同时复用 DASHSCOPE_API_KEY
+# LLM_PROVIDER=qwen
+# DASHSCOPE_API_KEY=sk-xxxx
+```
+
 其他变量见下方「配置」。首次启动时按 `WEB_ADMIN_USERNAME` / `WEB_ADMIN_PASSWORD` 创建管理员，已有管理员不会被覆盖。
 
 ## 配置
 
+### 模型 Provider
+
 | 变量 | 说明 | 默认 |
 |---|---|---|
-| `DEEPSEEK_API_KEY` | DeepSeek API 密钥 | 必填 |
+| `LLM_PROVIDER` | 模型厂商：`deepseek` / `openai` / `qwen` / `local` | `deepseek` |
+| `LLM_FALLBACK_PROVIDER` | 主厂商失败后的回退厂商 | 空 |
+| `DEEPSEEK_API_KEY` | DeepSeek 密钥；`LLM_PROVIDER=deepseek` 时使用 | 空 |
+| `OPENAI_API_KEY` | OpenAI 密钥；`LLM_PROVIDER=openai` 时使用 | 空 |
+| `DASHSCOPE_API_KEY` | 阿里云百炼密钥；Qwen LLM 和 RAG embedding 使用 | 空 |
+| `LOCAL_API_KEY` | 本地 OpenAI 兼容端点密钥 | 空 |
+| `LLM_BASE_URL` | 自定义模型服务地址 | 空 |
+| `LLM_API_KEY` | 直连网关时的 API 密钥 | 空 |
+| `LLM_MODEL_STRONG` | 覆盖 strong 模型名 | 厂商默认 |
+| `LLM_MODEL_CHEAP` | 覆盖 cheap 模型名 | 厂商默认 |
+| `LLM_THINKING` | 开启模型思考模式 | `0` |
+
+各 provider 的默认 strong / cheap 模型：
+
+| provider | 密钥变量 | strong | cheap |
+|---|---|---|---|
+| `deepseek` | `DEEPSEEK_API_KEY` | `deepseek-v4-pro` | `deepseek-flash` |
+| `openai` | `OPENAI_API_KEY` | `gpt-4o` | `gpt-4o-mini` |
+| `qwen` | `DASHSCOPE_API_KEY` | `qwen-max` | `qwen-turbo` |
+| `local` | `LOCAL_API_KEY`（可选） | `qwen2.5-7b-instruct` | `qwen2.5-7b-instruct` |
+
+> RAG 的 embedding 固定使用阿里云 `text-embedding-v4`，与 LLM provider 独立；即使 LLM 使用 DeepSeek，启用 RAG 时也需要配置 `DASHSCOPE_API_KEY`。
+
+### RAG / Embedding
+
+| 变量 | 说明 | 默认 |
+|---|---|---|
+| `RAG_ENABLED` | 是否启用 extract 的 RAG 检索 | `0` |
+| `RAG_CASES_PATH` | RAG 案例 JSONL 路径 | `runs/rag/pilot_cases.jsonl` |
+| `RAG_DB_PATH` | Milvus Lite 数据库路径 | `runs/rag/pilot_cases.db` |
+| `RAG_COLLECTION` | Milvus collection 名 | `pilot_or_cases` |
+| `RAG_TOP_K` | 检索返回的案例数量 | `1` |
+| `RAG_MIN_VECTOR_SCORE` | top-1 向量相似度阈值；低于阈值时回退固定 few-shot | `0.6` |
+| `DASHSCOPE_BASE_URL` | 阿里云 OpenAI 兼容 embedding 接口地址 | `https://dashscope.aliyuncs.com/compatible-mode/v1` |
+| `EMBEDDING_MODEL` | embedding 模型名 | `text-embedding-v4` |
+| `EMBEDDING_DIM` | embedding 维度 | `1024` |
+
+### Web 与用户
+
+| 变量 | 说明 | 默认 |
+|---|---|---|
 | `WEB_ADMIN_USERNAME` | 初始管理员用户名 | 空 |
 | `WEB_ADMIN_PASSWORD` | 初始管理员密码，至少 8 位 | 空 |
 | `WEB_SESSION_TTL_HOURS` | 登录会话有效小时数 | `168` |
 | `WEB_COOKIE_SECURE` | HTTPS 生产环境设为 `1` | `0` |
 | `WEB_LOGIN_RATE_PER_MIN` | 每 IP 每分钟登录尝试上限 | `10` |
-| `LLM_BASE_URL` | 自定义模型服务地址 | 空 |
-| `LLM_API_KEY` | 直连网关时的 API 密钥 | 空 |
-| `LLM_MODEL_STRONG` | 覆盖 strong 模型名 | 厂商默认 |
 | `WEB_HOST` | API 监听地址 | `127.0.0.1` |
 | `WEB_PORT` | API 端口 | `8000` |
 | `WEB_DB` | SQLite 任务库路径 | `runs/web.sqlite3` |
