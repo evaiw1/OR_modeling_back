@@ -19,16 +19,27 @@ class ExtractError(RuntimeError):
 
 
 def build_messages(
-    question: str, feedback: str | None = None, answers: dict | None = None
+    question: str,
+    feedback: str | None = None,
+    answers: dict | None = None,
+    rag_card: str | None = None,
 ) -> list[dict]:
-    """system + 固定的几条 few-shot + 原文（+ 用户补充 + 打回时的诊断）。
+    """system + 固定的几条 few-shot + 原文（+ 可选模式卡 + 用户补充 + 打回诊断）。
 
     不按"模型类型"挑示例：类型是建模的产出，不是输入。
     这几条覆盖的是**要识别的东西**——连续量、索引对象、矩阵参数、多期、情景。
+    rag_card 只可能是去除了实体名和数值的结构摘要，不能替换固定示例。
     """
     messages: list[dict] = [{"role": "system", "content": prompts.system("extract")}]
     messages.extend(prompts.fewshot("extract", ["base"]))
     user = question
+    if rag_card:
+        user = (
+            "【参考模式卡（只参考结构，禁止复用其中的实体名称、数值、参数或约束文本）】\n"
+            f"{rag_card}\n\n"
+            "【当前题目】\n"
+            f"{question}"
+        )
     if answers:
         # 用户补的数据和原文同等地位，可以直接进 parameters（来源标 assumption）
         lines = [f"- {name} = {value}" for name, value in answers.items()]

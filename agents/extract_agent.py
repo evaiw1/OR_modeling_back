@@ -78,12 +78,13 @@ async def aextract_agent(
     expected_kind: str | None = None,
     feedback: str | None = None,
     answers: dict | None = None,
+    rag_card: str | None = None,
     max_turns: int = MAX_TURNS,
 ) -> Spec:
     """带工具的抽取：模型可以先自查再提交（工具与 submit 的 accept 是同一个 check_extract）。"""
     gw: GatewayLike = gateway if gateway is not None else Gateway()
     text = normalize_tables(question)
-    messages = build_messages(text, feedback, answers)
+    messages = build_messages(text, feedback, answers, rag_card)
     # 阶段提示词结尾写着「只输出 JSON」，模型会照做而不调工具；agent 模式必须显式改要求。
     # 这句只加在 agent 路径上，prompts/extract.json（一次性版）保持原样。
     messages.append({"role": "system", "content": AGENT_HINT})

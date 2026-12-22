@@ -18,6 +18,10 @@ PySCIPOpt==6.3.0            # MIQP（整数 + 二次），免费免 license
 numpy==2.4.6                # 凸性判定（特征值）与 SciPy 后端需要
 # gurobipy==14.0.0          # 可选：装了就排在各类型第二位（license 过期会自动跳过）
 
+# —— RAG / 向量检索 ——
+pymilvus==3.0.4
+milvus-lite==3.2.2          # 本地轻量向量库；Windows 需显式安装
+
 # —— 图编排（已移至 old_arch；恢复旧图时再装回）——
 # langgraph==1.3.2
 # langgraph-checkpoint-sqlite==3.2.0

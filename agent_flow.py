@@ -92,6 +92,42 @@ def _save_stage(name: str, obj: Any, trace_dir: str | None) -> None:
     _save_artifact(name, obj, trace_dir)
 
 
+def _rag_requested(use_rag: bool | None) -> bool:
+    if use_rag is not None:
+        return use_rag
+    from rag.integration import rag_enabled_default
+
+    return rag_enabled_default()
+
+
+def _load_rag_context(question: str) -> tuple[str | None, dict[str, Any]]:
+    """检索可选 RAG 上下文；异常一律回退到固定 few-shot。"""
+    try:
+        from rag.integration import retrieve_context
+
+        context = retrieve_context(question, enabled=True)
+        return context.card or None, context.as_trace()
+    except Exception as exc:  # noqa: BLE001 - RAG 是可选增强，失败不能阻断主流程
+        return None, {
+            "enabled": True,
+            "rag_cases": [],
+            "rag_scores": [],
+            "rag_fallback": True,
+            "rag_error": f"{type(exc).__name__}: 检索失败，已回退固定 few-shot",
+            "rag_injected": False,
+        }
+
+
+def _save_rag_trace(payload: dict[str, Any], trace_dir: str | None) -> None:
+    if not trace_dir or not payload.get("enabled"):
+        return
+    folder = Path(trace_dir)
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "rag.json").write_text(
+        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+
 @dataclass
 class SolveResult:
     """一次完整求解的产物。字段和管道阶段一一对应。"""
@@ -110,6 +146,7 @@ class SolveResult:
     feedback: list[str] = field(default_factory=list)   # 每次重写的诊断
     issues: dict = field(default_factory=dict)          # {层: 最后一次没解决的问题}
     questions: list[str] = field(default_factory=list)  # blocked 时要问用户的话
+    rag: dict = field(default_factory=dict)             # extract 可选检索的留痕
     elapsed_s: float = 0.0
     cost_usd: float = 0.0
 
@@ -125,6 +162,7 @@ class SolveResult:
             "blocked": self.blocked,
             "timed_out": self.timed_out,
             "questions": list(self.questions),
+            "rag": dict(self.rag),
             "elapsed_s": self.elapsed_s,
             "cost_usd": round(self.cost_usd, 5),
             "retries": {
@@ -318,12 +356,13 @@ def _apply_answers(spec: Spec, answers: dict | None) -> None:
 async def _extract_verified(
     question: str, expected_kind: str | None, gw: GatewayLike, result: SolveResult,
     max_retries: int, answers: dict | None = None, *, stages: Stages,
-    trace_dir: str | None = None,
+    trace_dir: str | None = None, rag_card: str | None = None,
 ) -> Spec:
     """extract ⇄ verify_spec：不合格就带问题重抽。"""
     feedback: str | None = None
     spec = await stages.extract(
-        question, gw, expected_kind=expected_kind, feedback=feedback, answers=answers
+        question, gw, expected_kind=expected_kind, feedback=feedback, answers=answers,
+        rag_card=rag_card,
     )
     _accumulate(result, spec.usage)
     _save_stage("spec", spec, trace_dir)
@@ -337,7 +376,8 @@ async def _extract_verified(
         result.feedback.append(feedback)
         result.extract_retries += 1
         spec = await stages.extract(
-            question, gw, expected_kind=expected_kind, feedback=feedback, answers=answers
+            question, gw, expected_kind=expected_kind, feedback=feedback, answers=answers,
+            rag_card=rag_card,
         )
         _accumulate(result, spec.usage)
         _save_stage("spec", spec, trace_dir)
@@ -392,13 +432,14 @@ async def _leg_extract(
     answers: dict | None,
     stages: Stages,
     trace_dir: str | None = None,
+    rag_card: str | None = None,
 ) -> Spec | None:
     """阶段 2：extract ⇄ verify_spec；缺数据就 blocked。返回 None 表示提前结束。"""
     try:
         spec = await asyncio.wait_for(
             _extract_verified(
                 question, pre.problem_kind, gw, result, max_retries, answers,
-                stages=stages, trace_dir=trace_dir,
+                stages=stages, trace_dir=trace_dir, rag_card=rag_card,
             ),
             timeout=_budget(deadline),
         )
@@ -565,6 +606,7 @@ async def _asolve(
     max_seconds: float | None = None,
     answers: dict | None = None,
     trace_dir: str | None = None,
+    use_rag: bool | None = None,
 ) -> SolveResult:
     """编排主体：五个阶段的具体实现在 `stages` 里，打回与预算逻辑共用。"""
     started = time.perf_counter()
@@ -583,8 +625,17 @@ async def _asolve(
         result.questions = list(pre.questions)
         return _finish(result, started, trace_dir)
 
+    rag_card: str | None = None
+    if _rag_requested(use_rag):
+        rag_card, rag_trace = _load_rag_context(question)
+        result.rag = rag_trace
+        _save_rag_trace(result.rag, trace_dir)
+    else:
+        result.rag = {"enabled": False}
+
     spec = await _leg_extract(
-        question, pre, gw, result, deadline, max_extract_retries, answers, stages, trace_dir
+        question, pre, gw, result, deadline, max_extract_retries, answers, stages, trace_dir,
+        rag_card=rag_card,
     )
     if spec is None:
         return _finish(result, started, trace_dir)
@@ -622,6 +673,7 @@ async def asolve_agents(
     max_seconds: float | None = None,
     answers: dict | None = None,
     trace_dir: str | None = None,
+    use_rag: bool | None = None,
 ) -> SolveResult:
     """主流程：五个 AI 阶段走带工具的阶段 agent，编排/校验/打回仍走同一套。"""
     try:
@@ -636,6 +688,7 @@ async def asolve_agents(
             max_seconds=max_seconds,
             answers=answers,
             trace_dir=trace_dir,
+            use_rag=use_rag,
         )
     except Exception as exc:
         _persist_error(exc, trace_dir)
@@ -651,6 +704,7 @@ def solve(
     max_code_retries: int = MAX_CODE_RETRIES,
     max_seconds: float | None = None,
     answers: dict | None = None,
+    use_rag: bool | None = None,
 ) -> SolveResult:
     """同步版本：自己建 gateway 并负责关连接。"""
     return run_sync(
@@ -663,6 +717,7 @@ def solve(
         max_code_retries=max_code_retries,
         max_seconds=max_seconds,
         answers=answers,
+        use_rag=use_rag,
     )
 
 if __name__ == "__main__":
