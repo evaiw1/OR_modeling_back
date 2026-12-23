@@ -328,6 +328,193 @@ def _subset_member_issues(built: Model, spec: Spec) -> list[Issue]:
     return issues
 
 
+def _sequence_shape(value: object) -> list[int] | None:
+    """嵌套 list 的等长维度；不规整返回 None。"""
+    if not isinstance(value, (list, tuple)):
+        return []
+    if not value:
+        return [0]
+    children = [_sequence_shape(item) for item in value]
+    if any(shape is None for shape in children):
+        return None
+    first = children[0]
+    if first is None or any(shape != first for shape in children):
+        return None
+    return [len(value), *first]
+
+
+def _param_dimensions(spec: Spec, param: dict) -> list[list[str]] | None:
+    """返回参数的逐维成员；Spec 没给全成员或参数值形状不完整时返回 None。"""
+    index = list(param.get("index") or [])
+    if not index:
+        return None
+    index_sets = getattr(spec, "index_sets", None) or {}
+    dimensions: list[list[str]] = []
+    for set_name in index:
+        item = index_sets.get(set_name)
+        if not isinstance(item, dict):
+            return None
+        members = [str(member) for member in (item.get("members") or [])]
+        if not members:
+            return None
+        dimensions.append(members)
+    expected = [len(members) for members in dimensions]
+    if _sequence_shape(param.get("value")) != expected:
+        return None
+    return dimensions
+
+
+def _shape_matches(value: object, dimensions: list[list[str]]) -> bool:
+    if not dimensions:
+        return not isinstance(value, (dict, list, tuple))
+    expected = set(dimensions[0])
+    if isinstance(value, dict):
+        if {str(key) for key in value} != expected:
+            return False
+        return all(_shape_matches(inner, dimensions[1:]) for inner in value.values())
+    if isinstance(value, (list, tuple)):
+        if len(value) != len(dimensions[0]):
+            return False
+        return all(_shape_matches(inner, dimensions[1:]) for inner in value)
+    return False
+
+
+def _shape_desc(value: object) -> str:
+    if isinstance(value, dict):
+        return f"dict[{len(value)}]"
+    if isinstance(value, (list, tuple)):
+        shape = _sequence_shape(value)
+        return f"list{shape}" if shape is not None else "嵌套 list"
+    return type(value).__name__
+
+
+def _param_shape_issues(built: Model, spec: Spec) -> list[Issue]:
+    """resolved_params 必须保持 Spec 的索引形状，禁止模型静默改成另一套维度。"""
+    issues: list[Issue] = []
+    for param in getattr(spec, "parameters", []) or []:
+        name = str(param.get("name") or "").strip()
+        if not name or name not in built.resolved_params:
+            continue
+        dimensions = _param_dimensions(spec, param)
+        if dimensions is None:
+            continue  # Spec 自己没给完整值时不评判，避免误伤旧题
+        value = built.resolved_params[name]
+        if _shape_matches(value, dimensions):
+            continue
+        expected = [len(members) for members in dimensions]
+        issues.append(
+            Issue(
+                "MV01",
+                ERROR,
+                "resolved_params",
+                f"参数 {name} 的 Spec 索引是 {list(param.get('index') or [])}（形状 {expected}），"
+                f"模型给的是 {_shape_desc(value)}；不要擅自改变参数形状",
+                hint=(
+                    f"按 Spec 的 index_sets 原样保留 {name} 的维度与键；"
+                    "复合标签成员的顺序也不能自行交换"
+                ),
+            )
+        )
+    return issues
+
+
+def _for_all_bindings(
+    for_all: list[str], index_sets: dict
+) -> list[dict[str, str]]:
+    """展开约束的 for_all；无法唯一确定集合或组合过大时返回空。"""
+    entries: list[tuple[str, list[str]]] = []
+    for raw in for_all:
+        var, _, set_name = str(raw).strip().partition(" in ")
+        var = var.strip()
+        set_name = set_name.strip()
+        if not var:
+            return []
+        if not set_name:
+            if var not in index_sets:
+                return []
+            set_name = var
+        item = index_sets.get(set_name)
+        if not isinstance(item, dict):
+            return []
+        members = [str(member) for member in (item.get("members") or [])]
+        if not members:
+            return []
+        entries.append((var, members))
+    if not entries:
+        return []
+    bindings: list[dict[str, str]] = [{}]
+    for var, members in entries:
+        if len(bindings) * len(members) > 5000:
+            return []
+        bindings = [{**binding, var: member} for binding in bindings for member in members]
+    return bindings
+
+
+def _eval_key_expr(node: ast.AST, binding: dict[str, str]) -> str | None:
+    """只求值常量与 + 拼接的索引表达式；复杂表达式直接跳过。"""
+    if isinstance(node, ast.Constant) and isinstance(node.value, (str, int)):
+        return str(node.value)
+    if isinstance(node, ast.Name):
+        return binding.get(node.id)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _eval_key_expr(node.left, binding)
+        right = _eval_key_expr(node.right, binding)
+        if left is not None and right is not None:
+            return left + right
+    return None
+
+
+def _composite_key_issues(built: Model) -> list[Issue]:
+    """复合键拼接出来的键必须真的存在于参数键集合里。"""
+    issues: list[Issue] = []
+    index_sets = getattr(built, "index_sets", None) or {}
+    for kind, items in (("约束", built.constraints), ("目标", built.objectives)):
+        for item in items:
+            expr = str(item.get("expr", "")).strip()
+            if not expr:
+                continue
+            bindings = _for_all_bindings(item.get("for_all") or [], index_sets)
+            if not bindings:
+                continue
+            try:
+                tree = ast.parse(expr, mode="eval")
+            except SyntaxError:
+                continue  # MD01 已经拦过语法错误
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Subscript) or not isinstance(node.value, ast.Name):
+                    continue
+                name = node.value.id
+                value = built.resolved_params.get(name)
+                if not isinstance(value, dict) or not value:
+                    continue
+                generated = {
+                    key
+                    for binding in bindings
+                    if (key := _eval_key_expr(node.slice, binding)) is not None
+                }
+                if not generated:
+                    continue
+                allowed = {str(key) for key in value}
+                missing = sorted(generated - allowed)
+                if not missing:
+                    continue
+                label = str(item.get("name") or "").strip() or kind
+                issues.append(
+                    Issue(
+                        "MV01",
+                        ERROR,
+                        "constraints" if kind == "约束" else "objectives",
+                        f"{kind} {label} 中参数 {name} 的下标拼接得到 {missing[:3]}，"
+                        f"但参数键是 {sorted(allowed)[:3]}；复合索引必须按 Spec 成员顺序拼接",
+                        hint=(
+                            f"先查 index_sets 的成员示例（如 1-A），"
+                            f"再决定 {name} 的拼接顺序；不要按业务含义重排"
+                        ),
+                    )
+                )
+    return issues
+
+
 def _mtz_issues(built: Model) -> list[Issue]:
     """MTZ 消子回路若覆盖**整个集合**，回起点的弧也会被约束，模型必 infeasible。"""
     issues: list[Issue] = []
@@ -415,6 +602,8 @@ def _structural_issues(built: Model, spec: Spec) -> list[Issue]:
     issues.extend(_for_all_issues(built))
     issues.extend(_iter_set_issues(built))
     issues.extend(_subset_member_issues(built, spec))
+    issues.extend(_param_shape_issues(built, spec))
+    issues.extend(_composite_key_issues(built))
     return issues
 
 

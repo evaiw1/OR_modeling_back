@@ -33,10 +33,20 @@ class _Label(str):
         return type(self)(order[(order.index(str(self)) + step) % len(order)], order)
 
     def __sub__(self, other: object) -> Self:
-        return self._shift(-int(str(other)))
+        if not isinstance(other, int):
+            raise TypeError(f"标签只能按整数位移，得到 {type(other).__name__}")
+        return self._shift(-other)
 
     def __add__(self, other: object) -> Self:
-        return self._shift(int(str(other)))
+        # 时间标签的 t+1 是位移；模型也会用 p + "-" + t 拼复合键，不能把 "-" 当整数。
+        if isinstance(other, int):
+            return self._shift(other)
+        return type(self)(str.__add__(self, str(other)), self.order)
+
+    def __radd__(self, other: object) -> Self:
+        if isinstance(other, int):
+            return self._shift(other)
+        return type(self)(str.__add__(str(other), self), self.order)
 
 
 class _Indexed:

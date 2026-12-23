@@ -208,7 +208,7 @@ def _check_constraints(
                     detail = f"实算 {left:.6g} {op} {right:.6g}"
                 else:
                     satisfied = bool(eval(compile(expr, "<expr>", "eval"), scope))
-            except (KeyError, TypeError, ZeroDivisionError, NameError) as exc:
+            except (KeyError, TypeError, ValueError, ZeroDivisionError, NameError) as exc:
                 # 带上缺的具体键：时间下标位移越界（如 `s-1` 首期未定义）通常表现为 KeyError。
                 notes.append(f"约束 {con['name']} 无法验算（{type(exc).__name__}: {exc}），跳过")
                 unchecked.append(str(con.get("name", "")))
