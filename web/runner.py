@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import agent_flow
-from web.store import BLOCKED, DONE, FAILED, Store
+from web.store import BLOCKED, CANCELED, DONE, FAILED, Store
 
 LOG = logging.getLogger("web.runner")
 
@@ -43,6 +43,7 @@ class Runner:
         self.max_seconds = max_seconds
         self.trace_dir = trace_dir
         self.tasks: set[asyncio.Task] = set()
+        self._task_ids: dict[str, asyncio.Task[None]] = {}
 
     async def _default_solve(
         self, question: str, answers: dict | None, task_id: str = ""
@@ -55,12 +56,27 @@ class Runner:
 
     def submit(self, task_id: str) -> None:
         """后台跑，不等结果；返回后任务状态会由 runner 自己推进。"""
-        self._spawn(self._run(task_id))
+        self._spawn(self._run(task_id), task_id)
 
-    def _spawn(self, coro: Coroutine[Any, Any, None]) -> None:
+    def cancel(self, task_id: str) -> bool:
+        """取消对应的 asyncio 任务；没有在跑的任务时返回 False。"""
+        task = self._task_ids.get(task_id)
+        if task is None or task.done():
+            return False
+        task.cancel()
+        return True
+
+    def _spawn(self, coro: Coroutine[Any, Any, None], task_id: str) -> None:
         task: asyncio.Task[None] = asyncio.create_task(coro)
         self.tasks.add(task)
-        task.add_done_callback(self.tasks.discard)
+        self._task_ids[task_id] = task
+
+        def _done(finished: asyncio.Task[None]) -> None:
+            self.tasks.discard(finished)
+            if self._task_ids.get(task_id) is finished:
+                self._task_ids.pop(task_id, None)
+
+        task.add_done_callback(_done)
 
     async def drain(self) -> None:
         """等所有在跑的任务结束（测试与优雅关闭用）。"""
@@ -87,6 +103,9 @@ class Runner:
                 result = await self.solve(row["question"], answers)
             else:
                 result = await self._default_solve(row["question"], answers, task_id)
+        except asyncio.CancelledError:
+            self.store.finish(task_id, CANCELED, error="用户取消")
+            raise
         except Exception as exc:
             LOG.exception("任务 %s 失败", task_id)
             self.store.finish(task_id, FAILED, error=f"{type(exc).__name__}: {exc}")
@@ -112,5 +131,5 @@ class Runner:
             row = self.store.get(task_id)
             if row is None:
                 continue
-            self._spawn(self._run_claimed(task_id, row))
+            self._spawn(self._run_claimed(task_id, row), task_id)
         return moved

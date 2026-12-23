@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import logging
+import shutil
 import sqlite3
 import uuid
 from collections.abc import AsyncIterator
@@ -47,6 +48,9 @@ from web.schemas import (
     Health,
     LoginIn,
     LogoutOut,
+    OkOut,
+    PasswordChangeIn,
+    PasswordResetIn,
     SolutionOut,
     TaskAccepted,
     TaskCreate,
@@ -56,6 +60,7 @@ from web.schemas import (
     TraceOut,
     UserCreateIn,
     UserOut,
+    UserUpdateIn,
 )
 from web.store import BLOCKED, DONE, FAILED, QUEUED, RUNNING, Store
 
@@ -82,7 +87,13 @@ def _error(code: str, message: str, request: Request) -> JSONResponse:
         "invalid_request": 400,
         "task_not_found": 404,
         "task_not_blocked": 409,
+        "task_not_cancelable": 409,
+        "task_not_retryable": 409,
         "username_taken": 409,
+        "user_not_found": 404,
+        "user_disabled": 403,
+        "cannot_modify_self": 409,
+        "password_incorrect": 400,
         "rate_limited": 429,
         "unauthorized": 401,
         "invalid_credentials": 401,
@@ -93,7 +104,22 @@ def _error(code: str, message: str, request: Request) -> JSONResponse:
 
 
 def _user_out(user: User) -> UserOut:
-    return UserOut(id=user.id, username=user.username, role=user.role)
+    return UserOut(
+        id=user.id,
+        username=user.username,
+        role=user.role,
+        active=user.active,
+    )
+
+
+def _user_row_out(row: dict[str, Any]) -> UserOut:
+    return UserOut(
+        id=str(row["id"]),
+        username=str(row["username"]),
+        role=str(row["role"]),
+        active=bool(row.get("active", 1)),
+        created_at=str(row.get("created_at", "")),
+    )
 
 
 def _owner_scope(user: User) -> str | None:
@@ -101,11 +127,16 @@ def _owner_scope(user: User) -> str | None:
     return None if user.role == "admin" else user.id
 
 
-def _view(row: dict[str, Any], trace: list[dict[str, Any]] | None = None) -> TaskView:
+def _view(
+    row: dict[str, Any],
+    trace: list[dict[str, Any]] | None = None,
+    owner_username: str = "",
+) -> TaskView:
     """把库里的行整成对外视图。`trace` 是各阶段摘要（没有 trace 时为 None）。"""
     payload: dict[str, Any] = json.loads(row["result"]) if row.get("result") else {}
     return TaskView(
         task_id=row["id"],
+        owner_username=owner_username,
         question=row.get("question", ""),
         status=row["status"],
         stage=row.get("stage"),
@@ -249,6 +280,11 @@ def create_app(cfg: Config | None = None, solve: Any = None) -> FastAPI:
                 status_code=401,
                 detail={"code": "invalid_credentials", "message": "用户名或密码错误"},
             )
+        if not bool(row.get("active", 1)):
+            raise HTTPException(
+                status_code=403,
+                detail={"code": "user_disabled", "message": "账号已被禁用"},
+            )
         token = new_session_token()
         csrf_token = new_csrf_token()
         store.create_session(
@@ -267,8 +303,17 @@ def create_app(cfg: Config | None = None, solve: Any = None) -> FastAPI:
             max_age=conf.session_ttl_hours * 3600,
             path="/",
         )
-        return AuthOut(user=_user_out(User(id=str(row["id"]), username=str(row["username"]), role=str(row["role"]))),
-                       csrf_token=csrf_token)
+        return AuthOut(
+            user=_user_out(
+                User(
+                    id=str(row["id"]),
+                    username=str(row["username"]),
+                    role=str(row["role"]),
+                    active=True,
+                )
+            ),
+            csrf_token=csrf_token,
+        )
 
     @app.post("/api/auth/logout", response_model=LogoutOut)
     async def logout(
@@ -288,6 +333,33 @@ def create_app(cfg: Config | None = None, solve: Any = None) -> FastAPI:
     async def me(auth: Annotated[AuthContext, Depends(current_auth)]) -> AuthOut:
         return AuthOut(user=_user_out(auth.user), csrf_token=auth.csrf_token)
 
+    @app.post("/api/auth/change-password", response_model=OkOut)
+    async def change_password(
+        body: PasswordChangeIn,
+        response: Response,
+        auth: Annotated[AuthContext, Depends(require_csrf)],
+    ) -> OkOut:
+        row = store.get_user(auth.user.id)
+        if row is None:
+            raise HTTPException(
+                status_code=404,
+                detail={"code": "user_not_found", "message": "用户不存在"},
+            )
+        if not verify_password(body.current_password, str(row["password_hash"])):
+            raise HTTPException(
+                status_code=400,
+                detail={"code": "password_incorrect", "message": "当前密码不正确"},
+            )
+        store.set_user_password(auth.user.id, hash_password(body.new_password))
+        store.delete_user_sessions(auth.user.id)
+        response.delete_cookie(
+            key=conf.session_cookie_name,
+            path="/",
+            secure=conf.cookie_secure,
+            samesite="lax",
+        )
+        return OkOut()
+
     @app.post("/api/admin/users", response_model=UserOut, status_code=201)
     async def create_user(
         body: UserCreateIn,
@@ -300,16 +372,86 @@ def create_app(cfg: Config | None = None, solve: Any = None) -> FastAPI:
                 status_code=409,
                 detail={"code": "username_taken", "message": "用户名已存在"},
             ) from None
-        return UserOut(id=str(row["id"]), username=str(row["username"]), role=str(row["role"]))
+        return _user_row_out(row)
 
     @app.get("/api/admin/users", response_model=list[UserOut])
     async def list_users(
         _auth: Annotated[AuthContext, Depends(require_admin)],
     ) -> list[UserOut]:
-        return [
-            UserOut(id=str(row["id"]), username=str(row["username"]), role=str(row["role"]))
-            for row in store.list_users()
-        ]
+        return [_user_row_out(row) for row in store.list_users()]
+
+    @app.patch("/api/admin/users/{user_id}", response_model=UserOut)
+    async def update_user(
+        user_id: str,
+        body: UserUpdateIn,
+        auth: Annotated[AuthContext, Depends(require_admin_csrf)],
+    ) -> UserOut:
+        row = store.get_user(user_id)
+        if row is None:
+            raise HTTPException(
+                status_code=404,
+                detail={"code": "user_not_found", "message": "用户不存在"},
+            )
+        if user_id == auth.user.id and (
+            (body.role is not None and body.role != "admin") or body.active is False
+        ):
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "cannot_modify_self", "message": "不能禁用或降级当前登录管理员"},
+            )
+        if body.role is not None:
+            store.set_user_role(user_id, body.role)
+        if body.active is not None:
+            store.set_user_active(user_id, body.active)
+            if not body.active:
+                store.delete_user_sessions(user_id)
+        updated = store.get_user(user_id)
+        if updated is None:
+            raise HTTPException(
+                status_code=404,
+                detail={"code": "user_not_found", "message": "用户不存在"},
+            )
+        return _user_row_out(updated)
+
+    @app.post("/api/admin/users/{user_id}/reset-password", response_model=OkOut)
+    async def reset_user_password(
+        user_id: str,
+        body: PasswordResetIn,
+        auth: Annotated[AuthContext, Depends(require_admin_csrf)],
+    ) -> OkOut:
+        if user_id == auth.user.id:
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "cannot_modify_self", "message": "请使用修改密码功能"},
+            )
+        row = store.get_user(user_id)
+        if row is None:
+            raise HTTPException(
+                status_code=404,
+                detail={"code": "user_not_found", "message": "用户不存在"},
+            )
+        store.set_user_password(user_id, hash_password(body.new_password))
+        store.delete_user_sessions(user_id)
+        return OkOut()
+
+    @app.delete("/api/admin/users/{user_id}", response_model=OkOut)
+    async def delete_user(
+        user_id: str,
+        auth: Annotated[AuthContext, Depends(require_admin_csrf)],
+    ) -> OkOut:
+        if user_id == auth.user.id:
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "cannot_modify_self", "message": "不能删除当前登录管理员"},
+            )
+        row = store.get_user(user_id)
+        if row is None:
+            raise HTTPException(
+                status_code=404,
+                detail={"code": "user_not_found", "message": "用户不存在"},
+            )
+        store.delete_user(user_id)
+        return OkOut()
 
     @app.post("/api/tasks", response_model=TaskAccepted, status_code=202,
               dependencies=[Depends(rate_limit)])
@@ -337,7 +479,67 @@ def create_app(cfg: Config | None = None, solve: Any = None) -> FastAPI:
             raise task_not_found()
         traces = _load_traces(conf.trace_dir, task_id)
         summary = [_trace_summary(item) for item in traces] or None
-        return _view(row, summary)
+        owner = store.get_user(str(row.get("owner", "")))
+        return _view(row, summary, str(owner["username"]) if owner else "")
+
+    @app.post("/api/tasks/{task_id}/cancel", response_model=TaskAccepted, status_code=202)
+    async def cancel_task(
+        task_id: str,
+        auth: Annotated[AuthContext, Depends(require_csrf)],
+    ) -> TaskAccepted:
+        row = find_task(task_id, auth)
+        if row is None:
+            raise task_not_found()
+        if not store.cancel(task_id, owner=_owner_scope(auth.user)):
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "task_not_cancelable",
+                    "message": f"任务当前状态是 {row['status']}，不能取消",
+                },
+            )
+        runner.cancel(task_id)
+        return TaskAccepted(task_id=task_id, status="canceled")
+
+    @app.post("/api/tasks/{task_id}/retry", response_model=TaskAccepted, status_code=202)
+    async def retry_task(
+        task_id: str,
+        auth: Annotated[AuthContext, Depends(require_csrf)],
+    ) -> TaskAccepted:
+        row = find_task(task_id, auth)
+        if row is None:
+            raise task_not_found()
+        if row["status"] not in (FAILED, BLOCKED, "canceled"):
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "task_not_retryable",
+                    "message": f"任务当前状态是 {row['status']}，不能重试",
+                },
+            )
+        if not store.requeue(task_id, owner=_owner_scope(auth.user)):
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "task_not_retryable", "message": "任务状态已变化，无法重试"},
+            )
+        runner.submit(task_id)
+        return TaskAccepted(task_id=task_id)
+
+    @app.delete("/api/tasks/{task_id}", response_model=OkOut)
+    async def delete_task(
+        task_id: str,
+        auth: Annotated[AuthContext, Depends(require_csrf)],
+    ) -> OkOut:
+        row = find_task(task_id, auth)
+        if row is None:
+            raise task_not_found()
+        if row["status"] in (QUEUED, RUNNING):
+            store.cancel(task_id, owner=_owner_scope(auth.user))
+            runner.cancel(task_id)
+        if not store.delete_task(task_id, owner=_owner_scope(auth.user)):
+            raise task_not_found()
+        shutil.rmtree(conf.trace_dir / task_id, ignore_errors=True)
+        return OkOut()
 
     @app.get("/api/tasks/{task_id}/trace", response_model=TraceOut)
     async def get_trace(
@@ -380,15 +582,27 @@ def create_app(cfg: Config | None = None, solve: Any = None) -> FastAPI:
         auth: Annotated[AuthContext, Depends(current_auth)],
         limit: int = 20,
         offset: int = 0,
+        q: str = "",
+        status: str = "",
+        model_class: str = "",
     ) -> TaskList:
         limit = min(max(limit, 1), 100)
-        rows, total = store.history(limit, max(offset, 0), _owner_scope(auth.user))
+        rows, total = store.history(
+            limit,
+            max(offset, 0),
+            _owner_scope(auth.user),
+            status=status or None,
+            search=q.strip() or None,
+            model_class=model_class or None,
+        )
+        users = {str(row["id"]): str(row["username"]) for row in store.list_users()}
         items = []
         for row in rows:
             payload = json.loads(row["result"]) if row.get("result") else {}
             items.append(
                 TaskSummary(
                     task_id=row["id"],
+                    owner_username=users.get(str(row.get("owner", "")), ""),
                     status=row["status"],
                     verdict=payload.get("verdict"),
                     objective=payload.get("objective"),

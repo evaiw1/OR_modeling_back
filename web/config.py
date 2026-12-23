@@ -6,6 +6,8 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from runtime.llm import load_env
+
 DEFAULT_DB = Path("runs/web.sqlite3")
 
 
@@ -47,6 +49,7 @@ class Config:
 
 def load() -> Config:
     """从环境变量组装配置（见 AGENTS 里的表）。"""
+    load_env()
     origins = [
         item.strip()
         for item in os.getenv("WEB_CORS_ORIGINS", "http://localhost:5173").split(",")

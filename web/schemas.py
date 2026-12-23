@@ -44,6 +44,32 @@ class UserOut(BaseModel):
     id: str
     username: str
     role: str
+    active: bool = True
+    created_at: str = ""
+
+
+class UserUpdateIn(BaseModel):
+    """管理员修改用户角色或启用状态。"""
+
+    role: Literal["user", "admin"] | None = None
+    active: bool | None = None
+
+
+class PasswordChangeIn(BaseModel):
+    """用户修改自己的密码。"""
+
+    current_password: str = Field(..., min_length=1, max_length=256)
+    new_password: str = Field(..., min_length=8, max_length=256)
+
+
+class PasswordResetIn(BaseModel):
+    """管理员重置其他用户密码。"""
+
+    new_password: str = Field(..., min_length=8, max_length=256)
+
+
+class OkOut(BaseModel):
+    ok: bool = True
 
 
 class AuthOut(BaseModel):
@@ -87,6 +113,7 @@ class TaskView(BaseModel):
     """单个任务的完整视图（`x` 只给摘要）。"""
 
     task_id: str
+    owner_username: str = ""
     question: str = ""
     status: str
     stage: str | None = None
@@ -118,6 +145,7 @@ class TraceOut(BaseModel):
 
 class TaskSummary(BaseModel):
     task_id: str
+    owner_username: str = ""
     status: str
     verdict: str | None = None
     objective: float | None = None

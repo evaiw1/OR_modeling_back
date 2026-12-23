@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS users (
   username      TEXT NOT NULL UNIQUE,
   password_hash TEXT NOT NULL,
   role          TEXT NOT NULL DEFAULT 'user',
+  active        INTEGER NOT NULL DEFAULT 1,
   created_at    TEXT NOT NULL
 );
 
@@ -60,7 +61,9 @@ CREATE INDEX IF NOT EXISTS idx_sessions_token ON sessions(token_hash);
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
 """
 
-QUEUED, RUNNING, BLOCKED, DONE, FAILED = "queued", "running", "blocked", "done", "failed"
+QUEUED, RUNNING, BLOCKED, DONE, FAILED, CANCELED = (
+    "queued", "running", "blocked", "done", "failed", "canceled"
+)
 
 
 def now() -> str:
@@ -90,6 +93,9 @@ class Store:
             if "owner" not in columns:
                 conn.execute("ALTER TABLE tasks ADD COLUMN owner TEXT NOT NULL DEFAULT 'local'")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_owner_created ON tasks(owner, created_at)")
+            user_columns = {row["name"] for row in conn.execute("PRAGMA table_info(users)")}
+            if "active" not in user_columns:
+                conn.execute("ALTER TABLE users ADD COLUMN active INTEGER NOT NULL DEFAULT 1")
 
     # ---------------------------------------------------------------- 任务
     def create(self, question: str, owner: str, answers: dict | None = None) -> str:
@@ -181,23 +187,50 @@ class Store:
     def requeue(
         self, task_id: str, answers: dict | None = None, owner: str | None = None
     ) -> bool:
-        """blocked/超时 的任务重新排队；只有当前状态允许时才成功。"""
+        """blocked/failed/canceled 的任务重新排队；只有当前状态允许时才成功。"""
         with closing(self._connect()) as conn, conn:
             row = conn.execute(
                 "SELECT status, answers, owner FROM tasks WHERE id = ?", (task_id,)
             ).fetchone()
-            if row is None or row["status"] not in (BLOCKED, RUNNING):
+            if row is None or row["status"] not in (BLOCKED, RUNNING, FAILED, CANCELED):
                 return False
             if owner is not None and row["owner"] != owner:
                 return False
             merged = json.loads(row["answers"]) if row["answers"] else {}
             merged.update(answers or {})
             conn.execute(
-                "UPDATE tasks SET status = ?, answers = ?, error = NULL, claimed_at = NULL"
+                "UPDATE tasks SET status = ?, answers = ?, result = NULL, solution = NULL,"
+                " error = NULL, stage = NULL, claimed_at = NULL, finished_at = NULL"
                 " WHERE id = ?",
                 (QUEUED, json.dumps(merged, ensure_ascii=False) if merged else None, task_id),
             )
         return True
+
+    def cancel(self, task_id: str, owner: str | None = None) -> bool:
+        """取消 queued/running/blocked 任务；已结束任务拒绝。"""
+        with closing(self._connect()) as conn, conn:
+            row = conn.execute(
+                "SELECT status, owner FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+            if row is None or row["status"] not in (QUEUED, RUNNING, BLOCKED):
+                return False
+            if owner is not None and row["owner"] != owner:
+                return False
+            cur = conn.execute(
+                "UPDATE tasks SET status = ?, stage = NULL, error = ?, finished_at = ?"
+                " WHERE id = ? AND status IN (?, ?, ?)",
+                (CANCELED, "用户取消", now(), task_id, QUEUED, RUNNING, BLOCKED),
+            )
+            return bool(cur.rowcount)
+
+    def delete_task(self, task_id: str, owner: str | None = None) -> bool:
+        query = "DELETE FROM tasks WHERE id = ?"
+        params: list[Any] = [task_id]
+        if owner is not None:
+            query += " AND owner = ?"
+            params.append(owner)
+        with closing(self._connect()) as conn, conn:
+            return bool(conn.execute(query, params).rowcount)
 
     def recover(self, stale_after_s: int = 180) -> int:
         """进程重启或任务卡死：running 超时的改回 queued，返回条数。"""
@@ -213,14 +246,33 @@ class Store:
             return cur.rowcount
 
     def history(
-        self, limit: int = 20, offset: int = 0, owner: str | None = None
+        self,
+        limit: int = 20,
+        offset: int = 0,
+        owner: str | None = None,
+        status: str | None = None,
+        search: str | None = None,
+        model_class: str | None = None,
     ) -> tuple[list[dict], int]:
-        where = " WHERE owner = ?" if owner is not None else ""
-        params: list[Any] = [owner] if owner is not None else []
+        conditions: list[str] = []
+        params: list[Any] = []
+        if owner is not None:
+            conditions.append("owner = ?")
+            params.append(owner)
+        if status:
+            conditions.append("status = ?")
+            params.append(status)
+        if search:
+            conditions.append("instr(question, ?) > 0")
+            params.append(search)
+        if model_class:
+            conditions.append("json_extract(result, '$.model_class') = ?")
+            params.append(model_class)
+        where = (" WHERE " + " AND ".join(conditions)) if conditions else ""
         with closing(self._connect()) as conn:
             total = conn.execute(f"SELECT COUNT(*) AS n FROM tasks{where}", params).fetchone()["n"]
             rows = conn.execute(
-                "SELECT id, status, question, result, error, cost_usd, created_at, finished_at"
+                "SELECT id, owner, status, question, result, error, cost_usd, created_at, finished_at"
                 f" FROM tasks{where} ORDER BY created_at DESC LIMIT ? OFFSET ?",
                 [*params, limit, offset],
             ).fetchall()
@@ -288,13 +340,35 @@ class Store:
     def list_users(self) -> list[dict[str, Any]]:
         with closing(self._connect()) as conn:
             rows = conn.execute(
-                "SELECT id, username, role, created_at FROM users ORDER BY created_at"
+                "SELECT id, username, role, active, created_at FROM users ORDER BY created_at"
             ).fetchall()
         return [dict(row) for row in rows]
 
     def set_user_role(self, user_id: str, role: str) -> None:
         with closing(self._connect()) as conn, conn:
             conn.execute("UPDATE users SET role = ? WHERE id = ?", (role, user_id))
+
+    def set_user_active(self, user_id: str, active: bool) -> None:
+        with closing(self._connect()) as conn, conn:
+            conn.execute(
+                "UPDATE users SET active = ? WHERE id = ?", (1 if active else 0, user_id)
+            )
+
+    def set_user_password(self, user_id: str, password_hash: str) -> None:
+        with closing(self._connect()) as conn, conn:
+            conn.execute(
+                "UPDATE users SET password_hash = ? WHERE id = ?", (password_hash, user_id)
+            )
+
+    def delete_user(self, user_id: str) -> bool:
+        with closing(self._connect()) as conn, conn:
+            conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+            cur = conn.execute("DELETE FROM users WHERE id = ?", (user_id,))
+            return bool(cur.rowcount)
+
+    def delete_user_sessions(self, user_id: str) -> None:
+        with closing(self._connect()) as conn, conn:
+            conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
 
     def claim_legacy_tasks(self, owner: str) -> int:
         """把旧版本默认 owner='local' 的任务归到首个管理员。"""

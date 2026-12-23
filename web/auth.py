@@ -30,6 +30,7 @@ class User:
     id: str
     username: str
     role: str
+    active: bool = True
 
 
 @dataclass(frozen=True)
@@ -42,7 +43,12 @@ class AuthContext:
 
 
 def user_from_row(row: dict[str, Any]) -> User:
-    return User(id=str(row["id"]), username=str(row["username"]), role=str(row["role"]))
+    return User(
+        id=str(row["id"]),
+        username=str(row["username"]),
+        role=str(row["role"]),
+        active=bool(row.get("active", 1)),
+    )
 
 
 def hash_password(password: str) -> str:
@@ -117,7 +123,7 @@ async def current_auth(request: Request) -> AuthContext:
     if session is None:
         raise _unauthorized()
     row = store.get_user(str(session["user_id"]))
-    if row is None:
+    if row is None or not bool(row.get("active", 1)):
         store.delete_session(token_hash)
         raise _unauthorized()
     return AuthContext(
@@ -183,5 +189,10 @@ def ensure_admin(store: Store, cfg: Config) -> User | None:
         row = store.get_user(str(row["id"]))
         if row is None:
             raise RuntimeError("管理员角色更新后读取失败")
+    if not bool(row.get("active", 1)):
+        store.set_user_active(str(row["id"]), True)
+        row = store.get_user(str(row["id"]))
+        if row is None:
+            raise RuntimeError("管理员启用后读取失败")
     store.claim_legacy_tasks(str(row["id"]))
     return user_from_row(row)
