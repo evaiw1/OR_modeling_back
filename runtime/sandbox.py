@@ -10,10 +10,13 @@ import asyncio
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+from asyncio.subprocess import Process as AsyncProcess
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -74,9 +77,15 @@ def _clean_env(extra: dict | None = None) -> dict[str, str]:
     return env
 
 
-def _kill_tree(proc: subprocess.Popen) -> None:
+def _is_running(proc: subprocess.Popen | AsyncProcess) -> bool:
+    if isinstance(proc, subprocess.Popen):
+        return proc.poll() is None
+    return proc.returncode is None
+
+
+def _kill_tree(proc: subprocess.Popen | AsyncProcess) -> None:
     """Windows 上 taskkill /T 杀整棵树; 其它平台 killpg。"""
-    if proc.poll() is not None:
+    if not _is_running(proc):
         return
     try:
         if os.name == "nt":
@@ -96,8 +105,35 @@ def _kill_tree(proc: subprocess.Popen) -> None:
         # 杀不掉也不要紧，下面还会 proc.kill() 兜一次
         pass
     finally:
-        if proc.poll() is None:
+        if _is_running(proc):
             proc.kill()
+
+
+_ACTIVE_LOCK = threading.Lock()
+_ACTIVE_PROCESSES: dict[threading.Event, set[subprocess.Popen]] = {}
+
+
+def _register_cancel_process(event: threading.Event, proc: subprocess.Popen) -> None:
+    with _ACTIVE_LOCK:
+        _ACTIVE_PROCESSES.setdefault(event, set()).add(proc)
+
+
+def _unregister_cancel_process(event: threading.Event, proc: subprocess.Popen) -> None:
+    with _ACTIVE_LOCK:
+        processes = _ACTIVE_PROCESSES.get(event)
+        if processes is None:
+            return
+        processes.discard(proc)
+        if not processes:
+            _ACTIVE_PROCESSES.pop(event, None)
+
+
+def _cancel_active_processes(event: threading.Event) -> None:
+    """在事件循环之外杀掉某个异步任务已经启动的 solver 进程。"""
+    with _ACTIVE_LOCK:
+        processes = list(_ACTIVE_PROCESSES.get(event, ()))
+    for proc in processes:
+        _kill_tree(proc)
 
 
 def _classify(stderr: str, exit_code: int, timed_out: bool) -> str | None:
@@ -150,18 +186,14 @@ def _parse_pareto(raw: object) -> list[dict]:
     return points
 
 
-def run_code(
+def _prepare_run(
     code: str,
     *,
-    timeout: float = 60.0,
-    extra_env: dict | None = None,
-    keep_dir: bool = False,
-) -> RunResult:
-    """跑一段生成的代码，返回结构化结果。"""
+    extra_env: dict | None,
+    keep_dir: bool,
+) -> tuple[Path, list[str], dict[str, str], int]:
     if not code.strip():
         raise SandboxError("代码为空")
-
-    started = time.perf_counter()
     try:
         # 建在工作区内而非系统 temp：受限环境下系统 temp 不可写
         _TMP_ROOT.mkdir(parents=True, exist_ok=True)
@@ -169,41 +201,33 @@ def run_code(
     except OSError as exc:  # pragma: no cover - 环境问题
         raise SandboxError(f"创建临时目录失败：{exc}") from exc
     path = Path(tmp)
-    script = path / "main.py"
     try:
-        script.write_text(code, encoding="utf-8")
-        cmd = [sys.executable, "-I", "-X", "utf8", str(script)]
+        (path / "main.py").write_text(code, encoding="utf-8")
+        cmd = [sys.executable, "-I", "-X", "utf8", str(path / "main.py")]
         flags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
         # 子进程 TEMP 也指向沙箱目录，防 PuLP 写 MPS 时落到系统 temp
         env = _clean_env(
             {**(extra_env or {}), "TEMP": tmp, "TMP": tmp, "TMPDIR": tmp}
         )
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(path),
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            creationflags=flags,
-        )
-        timed_out = False
-        try:
-            stdout, stderr = proc.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            _kill_tree(proc)
-            stdout, stderr = proc.communicate()
-        elapsed = time.perf_counter() - started
-        exit_code = proc.returncode
-    finally:
+    except Exception:
         if not keep_dir:
-            import shutil
-
             shutil.rmtree(path, ignore_errors=True)
+        raise
+    return path, cmd, env, flags
 
+
+def _cleanup_run(path: Path, keep_dir: bool) -> None:
+    if not keep_dir:
+        shutil.rmtree(path, ignore_errors=True)
+
+
+def _make_result(
+    stdout: str,
+    stderr: str,
+    elapsed: float,
+    exit_code: int | None,
+    timed_out: bool,
+) -> RunResult:
     result = RunResult(
         stdout=(stdout or "")[-8000:],
         stderr=(stderr or "")[-8000:],
@@ -248,6 +272,52 @@ def run_code(
     return result
 
 
+def run_code(
+    code: str,
+    *,
+    timeout: float = 60.0,
+    extra_env: dict | None = None,
+    keep_dir: bool = False,
+    cancel_event: threading.Event | None = None,
+) -> RunResult:
+    """跑一段生成的代码，返回结构化结果。"""
+    started = time.perf_counter()
+    path, cmd, env, flags = _prepare_run(code, extra_env=extra_env, keep_dir=keep_dir)
+    stdout, stderr = "", ""
+    exit_code: int | None = None
+    timed_out = False
+    proc: subprocess.Popen | None = None
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(path),
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=flags,
+        )
+        if cancel_event is not None:
+            _register_cancel_process(cancel_event, proc)
+            if cancel_event.is_set():
+                _kill_tree(proc)
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            _kill_tree(proc)
+            stdout, stderr = proc.communicate()
+        elapsed = time.perf_counter() - started
+        exit_code = proc.returncode
+    finally:
+        if cancel_event is not None and proc is not None:
+            _unregister_cancel_process(cancel_event, proc)
+        _cleanup_run(path, keep_dir)
+    return _make_result(stdout, stderr, elapsed, exit_code, timed_out)
+
+
 async def arun_code(
     code: str,
     *,
@@ -255,10 +325,25 @@ async def arun_code(
     extra_env: dict | None = None,
     keep_dir: bool = False,
 ) -> RunResult:
-    """异步版 run_code，子进程调用丢到线程里跑。"""
-    return await asyncio.to_thread(
-        run_code, code, timeout=timeout, extra_env=extra_env, keep_dir=keep_dir
-    )
+    """异步版 run_code；取消时杀掉该任务已经启动的子进程。
+
+    同步 run_code 仍在工作线程里执行（Windows 沙箱下 asyncio 子进程会依赖命名管道），
+    所以用 cancel_event 把外部取消传进线程里的 Popen 生命周期。
+    """
+    cancel_event = threading.Event()
+    try:
+        return await asyncio.to_thread(
+            run_code,
+            code,
+            timeout=timeout,
+            extra_env=extra_env,
+            keep_dir=keep_dir,
+            cancel_event=cancel_event,
+        )
+    except asyncio.CancelledError:
+        cancel_event.set()
+        await asyncio.to_thread(_cancel_active_processes, cancel_event)
+        raise
 
 
 if __name__ == "__main__":

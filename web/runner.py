@@ -35,6 +35,8 @@ class Runner:
         solve: Solver | None = None,
         max_seconds: float | None = None,
         trace_dir: Path | None = None,
+        user_max_running: int | None = None,
+        admin_bypass_quota: bool = False,
     ) -> None:
         self.store = store
         self.semaphore = asyncio.Semaphore(max(1, concurrency))
@@ -42,8 +44,25 @@ class Runner:
         self._custom_solve = solve is not None
         self.max_seconds = max_seconds
         self.trace_dir = trace_dir
+        self.user_max_running = user_max_running
+        self.admin_bypass_quota = admin_bypass_quota
+        self._user_semaphores: dict[str, asyncio.Semaphore] = {}
         self.tasks: set[asyncio.Task] = set()
         self._task_ids: dict[str, asyncio.Task[None]] = {}
+
+    def _user_semaphore(self, owner: str) -> asyncio.Semaphore | None:
+        if self.user_max_running is None:
+            return None
+        if self.admin_bypass_quota:
+            user = self.store.get_user(owner)
+            if user is not None and user.get("role") == "admin":
+                return None
+        limit = max(1, self.user_max_running)
+        semaphore = self._user_semaphores.get(owner)
+        if semaphore is None:
+            semaphore = asyncio.Semaphore(limit)
+            self._user_semaphores[owner] = semaphore
+        return semaphore
 
     async def _default_solve(
         self, question: str, answers: dict | None, task_id: str = ""
@@ -84,6 +103,17 @@ class Runner:
             await asyncio.gather(*list(self.tasks), return_exceptions=True)
 
     async def _run(self, task_id: str) -> None:
+        row = self.store.get(task_id)
+        if row is None:
+            return
+        user_sem = self._user_semaphore(str(row["owner"]))
+        if user_sem is None:
+            await self._run_global(task_id)
+            return
+        async with user_sem:
+            await self._run_global(task_id)
+
+    async def _run_global(self, task_id: str) -> None:
         async with self.semaphore:
             row = self.store.claim(task_id)
             if row is None:
@@ -92,7 +122,15 @@ class Runner:
             await self._execute(task_id, row)
 
     async def _run_claimed(self, task_id: str, row: dict[str, Any]) -> None:
-        """recover 已经认领过，这里只补信号量。"""
+        """recover 已经认领过，这里只补并发信号量。"""
+        user_sem = self._user_semaphore(str(row["owner"]))
+        if user_sem is None:
+            await self._run_claimed_global(task_id, row)
+            return
+        async with user_sem:
+            await self._run_claimed_global(task_id, row)
+
+    async def _run_claimed_global(self, task_id: str, row: dict[str, Any]) -> None:
         async with self.semaphore:
             await self._execute(task_id, row)
 

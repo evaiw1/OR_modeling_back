@@ -35,6 +35,10 @@ class Config:
     concurrency: int = 4
     rate_per_min: int = 6
     login_rate_per_min: int = 10
+    user_max_running: int = 1
+    user_max_queued: int = 2
+    user_rate_per_min: int = 6
+    admin_bypass_quota: bool = False
     cors_origins: list[str] = field(default_factory=lambda: ["http://localhost:5173"])
     db_path: Path = DEFAULT_DB
     trace_dir: Path = Path("runs/trace")
@@ -61,6 +65,10 @@ def load() -> Config:
         concurrency=max(1, _int("WEB_CONCURRENCY", 4)),
         rate_per_min=max(1, _int("WEB_RATE_PER_MIN", 6)),
         login_rate_per_min=max(1, _int("WEB_LOGIN_RATE_PER_MIN", 10)),
+        user_max_running=max(1, _int("WEB_USER_MAX_RUNNING", 1)),
+        user_max_queued=max(1, _int("WEB_USER_MAX_QUEUED", 2)),
+        user_rate_per_min=max(1, _int("WEB_USER_RATE_PER_MIN", 6)),
+        admin_bypass_quota=_bool("WEB_ADMIN_BYPASS_QUOTA", False),
         cors_origins=origins,
         db_path=Path(os.getenv("WEB_DB", str(DEFAULT_DB))),
         trace_dir=Path(os.getenv("WEB_TRACE_DIR", "runs/trace")),

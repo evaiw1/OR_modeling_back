@@ -127,6 +127,11 @@ WEB_ADMIN_PASSWORD=请换成至少8位的密码
 | `WEB_SESSION_TTL_HOURS` | 登录会话有效小时数 | `168` |
 | `WEB_COOKIE_SECURE` | HTTPS 生产环境设为 `1` | `0` |
 | `WEB_LOGIN_RATE_PER_MIN` | 每 IP 每分钟登录尝试上限 | `10` |
+| `WEB_RATE_PER_MIN` | 每 IP 每分钟提交任务上限 | `6` |
+| `WEB_USER_MAX_RUNNING` | 每用户最多同时运行的任务数 | `1` |
+| `WEB_USER_MAX_QUEUED` | 每用户最多排队的任务数 | `2` |
+| `WEB_USER_RATE_PER_MIN` | 每用户每分钟提交任务上限 | `6` |
+| `WEB_ADMIN_BYPASS_QUOTA` | 管理员是否豁免任务配额 | `0` |
 | `WEB_HOST` | API 监听地址 | `127.0.0.1` |
 | `WEB_PORT` | API 端口 | `8000` |
 | `WEB_DB` | SQLite 任务库路径 | `runs/web.sqlite3` |

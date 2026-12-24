@@ -62,7 +62,7 @@ from web.schemas import (
     UserOut,
     UserUpdateIn,
 )
-from web.store import BLOCKED, DONE, FAILED, QUEUED, RUNNING, Store
+from web.store import BLOCKED, DONE, FAILED, QUEUED, RUNNING, Store, TaskQuotaExceeded
 
 LOG = logging.getLogger("web")
 
@@ -95,6 +95,8 @@ def _error(code: str, message: str, request: Request) -> JSONResponse:
         "cannot_modify_self": 409,
         "password_incorrect": 400,
         "rate_limited": 429,
+        "user_rate_limited": 429,
+        "task_quota_exceeded": 429,
         "unauthorized": 401,
         "invalid_credentials": 401,
         "forbidden": 403,
@@ -192,7 +194,12 @@ def create_app(cfg: Config | None = None, solve: Any = None) -> FastAPI:
     conf = cfg or config_module.load()
     store = Store(conf.db_path)
     runner = Runner(
-        store, concurrency=conf.concurrency, solve=solve, trace_dir=conf.trace_dir
+        store,
+        concurrency=conf.concurrency,
+        solve=solve,
+        trace_dir=conf.trace_dir,
+        user_max_running=conf.user_max_running,
+        admin_bypass_quota=conf.admin_bypass_quota,
     )
 
     @asynccontextmanager
@@ -264,6 +271,33 @@ def create_app(cfg: Config | None = None, solve: Any = None) -> FastAPI:
 
     def find_task(task_id: str, auth: AuthContext) -> dict[str, Any] | None:
         return store.get(task_id, _owner_scope(auth.user))
+
+    def quota_max_queued(user: User) -> int | None:
+        if conf.admin_bypass_quota and user.role == "admin":
+            return None
+        return conf.user_max_queued
+
+    def quota_error() -> HTTPException:
+        return HTTPException(
+            status_code=429,
+            detail={
+                "code": "task_quota_exceeded",
+                "message": (
+                    f"任务配额已用完：最多同时运行 {conf.user_max_running} 个、"
+                    f"排队 {conf.user_max_queued} 个任务，请等待已有任务完成"
+                ),
+            },
+        )
+
+    def user_rate_limit(user: User) -> None:
+        if not store.take_token(f"task:{user.id}", conf.user_rate_per_min):
+            raise HTTPException(
+                status_code=429,
+                detail={
+                    "code": "user_rate_limited",
+                    "message": f"当前用户每分钟最多提交 {conf.user_rate_per_min} 次",
+                },
+            )
 
     def task_not_found() -> HTTPException:
         return HTTPException(
@@ -465,7 +499,16 @@ def create_app(cfg: Config | None = None, solve: Any = None) -> FastAPI:
                 status_code=400,
                 detail={"code": "invalid_question", "message": f"原文超过 {conf.max_question_chars} 字符"},
             )
-        task_id = store.create(body.question, auth.user.id, body.answers)
+        user_rate_limit(auth.user)
+        try:
+            task_id = store.create_with_quota(
+                body.question,
+                auth.user.id,
+                body.answers,
+                max_queued=quota_max_queued(auth.user),
+            )
+        except TaskQuotaExceeded:
+            raise quota_error() from None
         runner.submit(task_id)
         LOG.info("新任务 %s（%d 字符，用户 %s）", task_id, len(body.question), auth.user.username)
         return TaskAccepted(task_id=task_id)
@@ -517,7 +560,15 @@ def create_app(cfg: Config | None = None, solve: Any = None) -> FastAPI:
                     "message": f"任务当前状态是 {row['status']}，不能重试",
                 },
             )
-        if not store.requeue(task_id, owner=_owner_scope(auth.user)):
+        try:
+            requeued = store.requeue(
+                task_id,
+                owner=_owner_scope(auth.user),
+                max_queued=quota_max_queued(auth.user),
+            )
+        except TaskQuotaExceeded:
+            raise quota_error() from None
+        if not requeued:
             raise HTTPException(
                 status_code=409,
                 detail={"code": "task_not_retryable", "message": "任务状态已变化，无法重试"},
@@ -563,7 +614,20 @@ def create_app(cfg: Config | None = None, solve: Any = None) -> FastAPI:
                 status_code=409,
                 detail={"code": "task_not_blocked", "message": f"任务当前状态是 {row['status']}，不接受补充数据"},
             )
-        store.requeue(task_id, body.answers, owner=_owner_scope(auth.user))
+        try:
+            requeued = store.requeue(
+                task_id,
+                body.answers,
+                owner=_owner_scope(auth.user),
+                max_queued=quota_max_queued(auth.user),
+            )
+        except TaskQuotaExceeded:
+            raise quota_error() from None
+        if not requeued:
+            raise HTTPException(
+                status_code=409,
+                detail={"code": "task_not_blocked", "message": "任务状态已变化，请刷新后重试"},
+            )
         runner.submit(task_id)
         return TaskAccepted(task_id=task_id)
 

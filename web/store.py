@@ -66,6 +66,18 @@ QUEUED, RUNNING, BLOCKED, DONE, FAILED, CANCELED = (
 )
 
 
+class TaskQuotaExceeded(RuntimeError):
+    """用户当前排队任务达到上限。"""
+
+    def __init__(self, running: int, queued: int, max_queued: int) -> None:
+        self.running = running
+        self.queued = queued
+        self.max_queued = max_queued
+        super().__init__(
+            f"当前运行 {running} 个任务、排队 {queued} 个任务，最多排队 {max_queued} 个"
+        )
+
+
 def now() -> str:
     """UTC ISO8601，秒级。"""
     return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -98,22 +110,59 @@ class Store:
                 conn.execute("ALTER TABLE users ADD COLUMN active INTEGER NOT NULL DEFAULT 1")
 
     # ---------------------------------------------------------------- 任务
-    def create(self, question: str, owner: str, answers: dict | None = None) -> str:
+    @staticmethod
+    def _active_counts(conn: sqlite3.Connection, owner: str) -> tuple[int, int]:
+        rows = conn.execute(
+            "SELECT status, COUNT(*) AS n FROM tasks"
+            " WHERE owner = ? AND status IN (?, ?) GROUP BY status",
+            (owner, QUEUED, RUNNING),
+        ).fetchall()
+        counts = {str(row["status"]): int(row["n"]) for row in rows}
+        return counts.get(RUNNING, 0), counts.get(QUEUED, 0)
+
+    @staticmethod
+    def _insert_task(
+        conn: sqlite3.Connection,
+        question: str,
+        owner: str,
+        answers: dict | None,
+    ) -> str:
         task_id = uuid.uuid4().hex
-        with closing(self._connect()) as conn, conn:
-            conn.execute(
-                "INSERT INTO tasks (id, owner, status, question, answers, created_at)"
-                " VALUES (?, ?, ?, ?, ?, ?)",
-                (
-                    task_id,
-                    owner,
-                    QUEUED,
-                    question,
-                    json.dumps(answers, ensure_ascii=False) if answers else None,
-                    now(),
-                ),
-            )
+        conn.execute(
+            "INSERT INTO tasks (id, owner, status, question, answers, created_at)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                task_id,
+                owner,
+                QUEUED,
+                question,
+                json.dumps(answers, ensure_ascii=False) if answers else None,
+                now(),
+            ),
+        )
         return task_id
+
+    def create(self, question: str, owner: str, answers: dict | None = None) -> str:
+        with closing(self._connect()) as conn, conn:
+            return self._insert_task(conn, question, owner, answers)
+
+    def create_with_quota(
+        self,
+        question: str,
+        owner: str,
+        answers: dict | None = None,
+        *,
+        max_queued: int | None = None,
+    ) -> str:
+        """创建任务；排队名额检查和插入在同一个 SQLite 事务里完成。"""
+        with closing(self._connect()) as conn, conn:
+            if max_queued is not None:
+                # 先拿写锁，避免两个并发提交都读到旧配额后同时插入
+                conn.execute("BEGIN IMMEDIATE")
+                running, queued = self._active_counts(conn, owner)
+                if queued >= max_queued:
+                    raise TaskQuotaExceeded(running, queued, max_queued)
+            return self._insert_task(conn, question, owner, answers)
 
     def get(self, task_id: str, owner: str | None = None) -> dict[str, Any] | None:
         query = "SELECT * FROM tasks WHERE id = ?"
@@ -185,10 +234,18 @@ class Store:
             )
 
     def requeue(
-        self, task_id: str, answers: dict | None = None, owner: str | None = None
+        self,
+        task_id: str,
+        answers: dict | None = None,
+        owner: str | None = None,
+        *,
+        max_queued: int | None = None,
     ) -> bool:
         """blocked/failed/canceled 的任务重新排队；只有当前状态允许时才成功。"""
         with closing(self._connect()) as conn, conn:
+            if max_queued is not None:
+                # 配额检查和重新排队必须在同一个写事务里完成
+                conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
                 "SELECT status, answers, owner FROM tasks WHERE id = ?", (task_id,)
             ).fetchone()
@@ -196,6 +253,10 @@ class Store:
                 return False
             if owner is not None and row["owner"] != owner:
                 return False
+            if max_queued is not None:
+                running, queued = self._active_counts(conn, str(row["owner"]))
+                if queued >= max_queued:
+                    raise TaskQuotaExceeded(running, queued, max_queued)
             merged = json.loads(row["answers"]) if row["answers"] else {}
             merged.update(answers or {})
             conn.execute(
