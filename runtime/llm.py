@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import os
 import re
 import sys
@@ -19,6 +20,8 @@ from pathlib import Path
 from typing import Protocol
 
 from runtime.flags import flag
+
+LOG = logging.getLogger("runtime.llm")
 
 # ---------------------------------------------------------------- 厂商注册表
 PROVIDERS: dict[str, dict] = {
@@ -96,6 +99,89 @@ def usage_of(reply: Reply, **extra: object) -> dict:
 
 class GatewayError(RuntimeError):
     """网关层面的失败：没配密钥、路由不通、上游报错。"""
+
+
+_RETRY_NAMES = {
+    "APITimeoutError",
+    "APIConnectionError",
+    "RateLimitError",
+    "InternalServerError",
+    "TimeoutError",
+    "ConnectError",
+    "ReadError",
+    "WriteError",
+    "RemoteProtocolError",
+    "PoolTimeout",
+    "ConnectionError",
+    "ConnectionResetError",
+    "ConnectionRefusedError",
+}
+_FALLBACK_NAMES = {
+    "AuthenticationError",
+    "PermissionDeniedError",
+}
+_FATAL_NAMES = {
+    "BadRequestError",
+    "NotFoundError",
+    "UnprocessableEntityError",
+    "APIResponseValidationError",
+    "ContentPolicyViolationError",
+}
+
+
+def _exception_chain(exc: BaseException) -> list[BaseException]:
+    chain: list[BaseException] = []
+    current: BaseException | None = exc
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        chain.append(current)
+        seen.add(id(current))
+        current = current.__cause__ or current.__context__
+    return chain
+
+
+def _status_code(exc: BaseException) -> int | None:
+    for item in _exception_chain(exc):
+        status = getattr(item, "status_code", None)
+        if isinstance(status, int):
+            return status
+        response = getattr(item, "response", None)
+        response_status = getattr(response, "status_code", None)
+        if isinstance(response_status, int):
+            return response_status
+    return None
+
+
+def _error_kind(exc: BaseException) -> str:
+    """把上游异常分成 retry / fallback / fatal，未知错误按 fatal 处理。"""
+    status = _status_code(exc)
+    if status is not None:
+        if status in {401, 402, 403}:
+            return "fallback"
+        if status in {408, 409, 425, 429} or status >= 500:
+            return "retry"
+        if 400 <= status < 500:
+            return "fatal"
+    for item in _exception_chain(exc):
+        name = type(item).__name__
+        if name in _FALLBACK_NAMES:
+            return "fallback"
+        if name in _FATAL_NAMES:
+            return "fatal"
+        if name in _RETRY_NAMES or name.endswith("Timeout"):
+            return "retry"
+    return "fatal"
+
+
+def _gateway_error(route: Route, exc: BaseException, attempts: int) -> GatewayError:
+    status = _status_code(exc)
+    detail = (
+        f"provider={route.provider} model={route.model} "
+        f"kind={_error_kind(exc)} attempts={attempts}"
+    )
+    if status is not None:
+        detail += f" status={status}"
+    return GatewayError(f"调用失败（{detail}）：{type(exc).__name__}: {str(exc)[:300]}")
 
 
 # ---------------------------------------------------------------- .env
@@ -412,33 +498,72 @@ class Gateway:
             )
 
         last_error: Exception | None = None
+        attempts = 0
         for attempt in range(self.max_retries + 1):
+            attempts += 1
             try:
                 return await self._call(
                     route, messages, temperature, json_mode, max_tokens, thinking,
                     tools, tool_choice,
                 )
-            except Exception as exc:  # noqa: BLE001 —— 网络/限流/鉴权都该重试
+            except Exception as exc:
+                kind = _error_kind(exc)
                 last_error = exc
+                LOG.warning(
+                    "LLM 调用失败 provider=%s model=%s attempt=%d/%d kind=%s status=%s",
+                    route.provider,
+                    route.model,
+                    attempts,
+                    self.max_retries + 1,
+                    kind,
+                    _status_code(exc),
+                )
+                if kind == "fatal":
+                    raise _gateway_error(route, exc, attempts) from exc
+                if kind == "fallback":
+                    break
                 if attempt < self.max_retries:
                     await asyncio.sleep(1.5 * (attempt + 1))
 
         # 主路彻底失败：看有没有配回退
         if self.fallback_provider and self.fallback_provider != route.provider:
-            backup = Route(
-                provider=self.fallback_provider,
-                base_url=self._provider_conf(self.fallback_provider)["base_url"],
-                model=self._provider_conf(self.fallback_provider)[role],
-                role=role,
+            return await self._fallback_call(
+                route, role, messages, temperature, json_mode, max_tokens, thinking,
+                tools, tool_choice,
             )
+        if last_error is None:
+            raise GatewayError(f"调用失败：provider={route.provider} 没有返回结果")
+        raise _gateway_error(route, last_error, attempts)
+
+    async def _fallback_call(
+        self,
+        route: Route,
+        role: str,
+        messages: list[dict],
+        temperature: float,
+        json_mode: bool,
+        max_tokens: int | None,
+        thinking: bool | None,
+        tools: list[dict] | None,
+        tool_choice: str | dict | None,
+    ) -> Reply:
+        backup = Route(
+            provider=self.fallback_provider,
+            base_url=self._provider_conf(self.fallback_provider)["base_url"],
+            model=self._provider_conf(self.fallback_provider)[role],
+            role=role,
+        )
+        LOG.warning("LLM 主路失败，切换 fallback provider=%s model=%s",
+                    backup.provider, backup.model)
+        try:
             reply = await self._call(
                 backup, messages, temperature, json_mode, max_tokens, thinking,
                 tools, tool_choice,
             )
-            reply.fallback_from = route.provider
-            return reply
-
-        raise GatewayError(f"调用失败（重试 {self.max_retries} 次）：{last_error}")
+        except Exception as exc:
+            raise _gateway_error(backup, exc, 1) from exc
+        reply.fallback_from = route.provider
+        return reply
 
     async def aclose(self) -> None:
         """关闭底层连接。"""
